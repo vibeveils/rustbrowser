@@ -32,7 +32,9 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Build wasm engine, relay and single-file page
-        run: ./build.sh
+        run: |
+          chmod +x ./build.sh
+          ./build.sh
       - name: Bundle the web folder
         run: |
           mkdir -p out
