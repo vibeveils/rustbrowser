@@ -1,0 +1,14 @@
+[package]
+name = "relay"
+version = "0.1.0"
+edition = "2021"
+description = "Static file server + raw TCP/TLS byte pipe so the wasm browser can speak HTTP/1.1 itself"
+
+[features]
+default = ["tls"]
+# TLS is transport only: the engine still writes and parses every HTTP message.
+tls = ["dep:rustls", "dep:webpki-roots"]
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
+webpki-roots = { version = "0.26", optional = true }

@@ -1,0 +1,8 @@
+[package]
+name = "engine"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight no_std HTML/CSS browser engine compiled to WebAssembly"
+
+[lib]
+crate-type = ["cdylib", "rlib"]

@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RustWasm Browser</title>
+<style>
+  :root { --chrome: #f1f0ee; --line: #d6d3ce; --ink: #22211f; --muted: #6f6b65; --accent: #c2410c; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; font: 13px/1.3 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: var(--chrome); }
+  #app { display: flex; flex-direction: column; height: 100%; }
+  #bar { display: flex; align-items: center; gap: 6px; padding: 7px 10px; border-bottom: 1px solid var(--line); background: var(--chrome); }
+  #bar button { width: 30px; height: 30px; border: 1px solid transparent; border-radius: 7px; background: transparent; font-size: 16px; color: var(--ink); cursor: pointer; display: grid; place-items: center; }
+  #bar button:hover:not(:disabled) { background: #e3e1dd; }
+  #bar button:disabled { color: #b5b1aa; cursor: default; }
+  #nav { flex: 1; display: flex; }
+  #addr { flex: 1; height: 32px; border: 1px solid var(--line); border-radius: 8px; padding: 0 12px; font: 13px ui-monospace, "SF Mono", Menlo, Consolas, monospace; background: #fff; color: var(--ink); outline: none; }
+  #addr:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(194,65,12,.15); }
+  #brand { font-weight: 650; letter-spacing: .02em; color: var(--accent); padding: 0 4px 0 2px; white-space: nowrap; }
+  #view { position: relative; flex: 1; overflow: auto; background: #fff; }
+  #canvas { position: sticky; top: 0; left: 0; display: block; }
+  #spacer { position: absolute; top: 0; left: 0; width: 1px; pointer-events: none; }
+  #foot { display: flex; gap: 14px; align-items: center; padding: 3px 10px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; min-height: 22px; }
+  #status { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  #mode { white-space: nowrap; cursor: help; }
+  #perf { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .overlay { position: absolute; z-index: 5; margin: 0; border: 2px solid var(--accent); border-radius: 2px; font: 13.333px sans-serif; padding: 1px 3px; background: #fff; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="bar">
+    <span id="brand">◆ rwb</span>
+    <button id="back" title="Back (Alt+←)" disabled>←</button>
+    <button id="fwd" title="Forward (Alt+→)" disabled>→</button>
+    <button id="reload" title="Reload">↻</button>
+    <button id="home" title="Start page">⌂</button>
+    <form id="nav"><input id="addr" spellcheck="false" autocomplete="off" placeholder="Enter an http:// address, data: URL, or about: page"></form>
+  </div>
+  <div id="view"><div id="spacer"></div><canvas id="canvas"></canvas></div>
+  <div id="foot"><span id="status">Starting…</span><span id="perf"></span><span id="mode"></span></div>
+</div>
+
+<!-- Built-in pages: rendered by the engine like any other HTML document. -->
+<script type="text/plain" id="home-page"><!DOCTYPE html>
+<html>
+<head>
+<title>Start page</title>
+<style>
+  body { font-family: Georgia, "Times New Roman", serif; margin: 0; color: #222; background: #fbfaf7; }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 36px 24px 60px; }
+  h1 { font-size: 34px; margin: 0 0 6px; font-weight: normal; }
+  h1 span { color: #c2410c; }
+  .lede { font-size: 18px; color: #555; margin-top: 0; }
+  h2 { font: bold 13px/1 sans-serif; text-transform: uppercase; letter-spacing: 1px; color: #888; margin: 34px 0 10px; border-bottom: 1px solid #e4e1da; padding-bottom: 8px; }
+  ul.cards { list-style: none; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: 12px; }
+  ul.cards li { flex: 1 1 200px; background: #fff; border: 1px solid #e4e1da; border-radius: 8px; padding: 14px 16px; }
+  ul.cards a { font: bold 15px sans-serif; color: #c2410c; text-decoration: none; }
+  ul.cards p { margin: 6px 0 0; font-size: 14px; color: #666; }
+  code { font-family: Menlo, Consolas, monospace; font-size: 13px; background: #f0ede6; padding: 1px 4px; border-radius: 3px; }
+  table.pipe { border-collapse: collapse; width: 100%; font: 14px sans-serif; }
+  table.pipe td { border-bottom: 1px solid #eee; padding: 7px 8px; vertical-align: top; }
+  table.pipe td:first-child { color: #c2410c; white-space: nowrap; font-weight: bold; width: 1%; }
+  .note { background: #fff7ed; border-left: 4px solid #fb923c; padding: 10px 14px; font: 14px/1.5 sans-serif; color: #7c2d12; }
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>A tiny browser, <span>written in Rust</span></h1>
+<p class="lede">Everything on this page was parsed, styled and laid out by a from-scratch engine compiled to WebAssembly. The host page only paints the resulting display list onto a canvas.</p>
+
+<h2>Try it</h2>
+<ul class="cards">
+  <li><a href="about:demo">CSS showcase</a><p>Floats, flexbox, positioning, borders, lists, fonts, backgrounds.</p></li>
+  <li><a href="about:tables">Tables</a><p>Automatic table layout, colspan / rowspan, legacy attributes.</p></li>
+  <li><a href="about:forms">Forms</a><p>Text fields, checkboxes, selects and real form submission.</p></li>
+  <li><a href="data:text/html;charset=utf-8,%3Ch1%20style%3D%22color%3Ateal%22%3EHello%20from%20a%20data%3A%20URL%3C%2Fh1%3E%3Cp%3ERFC%202397%2C%20decoded%20by%20the%20engine.%3C%2Fp%3E%3Cp%3E%3Ca%20href%3D%22about%3Ahome%22%3EBack%3C%2Fa%3E%3C%2Fp%3E">A data: URL</a><p>Decoded per RFC 2397 inside the engine.</p></li>
+  <li><a href="view-source:about:demo">View source</a><p>Prefix any address with <code>view-source:</code></p></li>
+  <li><a href="http://info.cern.ch/hypertext/WWW/TheProject.html">The first website</a><p>A real http:// site (needs the relay, see below).</p></li>
+</ul>
+
+<h2>Pipeline</h2>
+<table class="pipe">
+<tr><td>URL</td><td>RFC 3986 parsing, normalisation and reference resolution (§5.2)</td></tr>
+<tr><td>HTTP</td><td>HTTP/1.1 request serialisation and response parsing (RFC 9112): status line, field lines, obs-fold, chunked transfer coding, Content-Length; redirects (RFC 9110 §15.4); media types (§8.3.1)</td></tr>
+<tr><td>Bytes → text</td><td>BOM, transport charset and <code>&lt;meta charset&gt;</code> sniffing; UTF-8, windows-1252, UTF-16</td></tr>
+<tr><td>HTML</td><td>WHATWG tokenizer state machine with all 2,231 named character references; tree builder with implied tags, scopes, formatting-element reconstruction, table fix-ups and foster parenting</td></tr>
+<tr><td>CSS</td><td>CSS Syntax 3 tokenizer, selectors with specificity, <code>@media</code>, <code>@import</code>, <code>@supports</code>, cascade with origins and <code>!important</code>, inheritance, custom properties and <code>var()</code>, <code>calc()</code></td></tr>
+<tr><td>Layout</td><td>Normal flow with margin collapsing, inline formatting with line breaking and text-align, floats, relative / absolute / fixed positioning, lists, tables (CSS 2.1 §17), flexbox</td></tr>
+</table>
+
+<h2>Networking</h2>
+<p class="note">A web page cannot open raw TCP sockets, so there are two modes (see the bottom-right corner).
+With the bundled <b>relay</b> running, the Rust engine writes each HTTP/1.1 request itself and parses the raw response bytes; the relay just pipes them over TCP. Without it, http(s) pages load through the host browser's <code>fetch()</code>, which only works for servers that allow cross-origin requests.</p>
+</div>
+</body>
+</html>
+</script>
+
+<script type="text/plain" id="demo-page"><!DOCTYPE html>
+<html>
+<head>
+<title>CSS showcase</title>
+<style>
+  :root { --brand: #2563eb; --soft: #eff6ff; }
+  body { font: 16px/1.5 sans-serif; margin: 0; color: #1f2937; }
+  header { background: #111827; color: white; padding: 14px 24px; display: flex; align-items: center; gap: 18px; }
+  header .logo { font-weight: bold; font-size: 20px; }
+  header nav { margin-left: auto; }
+  header nav a { color: #cbd5e1; margin-left: 16px; text-decoration: none; }
+  main { max-width: 820px; margin: 0 auto; padding: 8px 24px 48px; }
+  h2 { border-bottom: 2px solid var(--brand); padding-bottom: 4px; margin-top: 36px; }
+  .float-img { float: left; width: 120px; height: 90px; margin: 4px 16px 8px 0; background: linear-gradient(red, blue); background-color: #fbbf24; border-radius: 6px; }
+  .pull { float: right; width: 34%; margin: 0 0 10px 16px; padding: 10px 14px; background: var(--soft); border-left: 4px solid var(--brand); font-style: italic; }
+  .clear { clear: both; }
+  .row { display: flex; gap: 12px; }
+  .row > div { flex: 1; background: #f3f4f6; border: 1px solid #d1d5db; border-radius: 6px; padding: 10px; }
+  .row > .wide { flex: 2; background: var(--soft); }
+  .centered { display: flex; justify-content: space-between; align-items: center; background: #ecfdf5; padding: 8px 12px; border-radius: 6px; }
+  .box { position: relative; height: 110px; background: repeating-linear-gradient(45deg, #eee, #eee 10px, #fff 10px, #fff 20px); background-color: #f5f5f4; border: 1px dashed #a8a29e; }
+  .badge { position: absolute; top: 10px; right: 10px; background: #dc2626; color: white; padding: 2px 10px; border-radius: 999px; font-size: 13px; }
+  .corner { position: absolute; bottom: 8px; left: 8px; background: white; border: 1px solid #a8a29e; padding: 2px 8px; }
+  .nudge { position: relative; top: 6px; left: 14px; color: #7c3aed; }
+  .borders span { display: inline-block; margin: 4px; padding: 6px 10px; border-width: 4px; border-color: #0ea5e9; }
+  ol.roman { list-style-type: upper-roman; }
+  ul.squares { list-style: square; }
+  .fonts p { margin: 4px 0; }
+  .serif { font-family: Georgia, serif; } .mono { font-family: monospace; } .caps { font-variant: small-caps; letter-spacing: 1px; }
+  .upper { text-transform: uppercase; } .cap { text-transform: capitalize; }
+  .justify { text-align: justify; } .right { text-align: right; } .center { text-align: center; }
+  .card::before { content: "★ "; color: #f59e0b; }
+  q { color: #475569; }
+  .ib { display: inline-block; width: 30%; vertical-align: top; background: #fef3c7; margin: 0 1% 8px 0; padding: 8px; box-sizing: border-box; }
+  @media (max-width: 600px) { .row { flex-direction: column; } header nav { display: none; } }
+</style>
+</head>
+<body>
+<header><span class="logo">Showcase</span><span>styled by the engine</span>
+<nav><a href="#flow">Flow</a><a href="#flex">Flex</a><a href="#pos">Positioning</a><a href="about:home">Home</a></nav></header>
+<main>
+<h2 id="flow">Floats &amp; inline formatting</h2>
+<div class="float-img"></div>
+<div class="pull">“Floats push line boxes aside; block boxes flow under them.”</div>
+<p>This paragraph wraps around a left float and a right-floated pull quote. Inline content supports <b>bold</b>, <i>italic</i>, <u>underline</u>, <s>strike-through</s>, <code>code</code>, <mark>highlighted</mark>, <small>small</small>, sub<sub>script</sub> and super<sup>script</sup>, plus <a href="#pos">links</a> and <span style="background:#fde68a;padding:0 4px;border:1px solid #d97706">padded inline boxes that can span lines when the text gets long enough to wrap</span>. Character references like &copy; &mdash; &frac12; &hearts; &#x263A; and &rarr; are decoded by the tokenizer.</p>
+<p class="justify">Justified text distributes the free space on each line among the word gaps, except on the last line. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.</p>
+<p class="clear center">This paragraph clears both floats and is centred.</p>
+<p class="right">Right-aligned, with <span class="nudge">relatively positioned</span> text.</p>
+
+<h2 id="flex">Flexbox</h2>
+<div class="row"><div>flex: 1</div><div class="wide">flex: 2 — gets twice the free space</div><div>flex: 1</div></div>
+<p></p>
+<div class="centered"><span>justify-content: space-between</span><b>align-items: center</b><button>A button</button></div>
+
+<h2 id="pos">Positioning</h2>
+<div class="box"><span class="badge">absolute top/right</span><span class="corner">absolute bottom/left</span><p style="margin:0;padding:12px">A relatively positioned container establishes the containing block.</p></div>
+
+<h2>Borders</h2>
+<div class="borders"><span style="border-style:solid">solid</span><span style="border-style:dashed">dashed</span><span style="border-style:dotted">dotted</span><span style="border-style:double">double</span><span style="border-style:inset;border-color:#999">inset</span><span style="border-style:outset;border-color:#999">outset</span><span style="border-style:solid;border-radius:12px">rounded</span></div>
+
+<h2>Lists</h2>
+<div class="ib"><ol><li>decimal</li><li>numbers</li><li value="10">value=10</li><li>continues</li></ol></div>
+<div class="ib"><ol class="roman"><li>upper</li><li>roman</li><li>numerals</li></ol></div>
+<div class="ib"><ul class="squares"><li>squares<ul><li>nested circle</li></ul></li><li>more</li></ul></div>
+
+<h2>Text</h2>
+<div class="fonts">
+<p class="serif">Serif: The quick brown fox jumps over the lazy dog.</p>
+<p class="mono">Monospace: fn main() { println!("hi"); }</p>
+<p class="caps">Small caps with letter spacing</p>
+<p class="upper">text-transform: uppercase</p>
+<p class="cap">text-transform: capitalize each word</p>
+<p class="card">A ::before pseudo-element and a <q>quoted phrase</q> using open-quote / close-quote.</p>
+<p style="font-size:calc(1rem + 6px); color: hsl(280 60% 45%)">calc() and hsl() colours with var(): <span style="color: var(--brand)">var(--brand)</span></p>
+</div>
+<pre>  pre-formatted text
+      keeps    its   spaces
+	and tabs</pre>
+<hr>
+<p style="color:#888;font-size:13px">End of showcase. <a href="#flow">Back to top</a></p>
+</main>
+</body>
+</html>
+</script>
+
+<script type="text/plain" id="tables-page"><!DOCTYPE html>
+<html>
+<head>
+<title>Tables</title>
+<style>
+  body { font: 15px/1.4 sans-serif; margin: 24px; }
+  table.data { border-collapse: collapse; width: 100%; margin-bottom: 24px; }
+  table.data th, table.data td { border: 1px solid #cbd5e1; padding: 6px 10px; }
+  table.data thead th { background: #1e293b; color: #fff; text-align: left; }
+  table.data tbody tr:nth-child(even) { background: #f1f5f9; }
+  table.data td.num { text-align: right; font-family: monospace; }
+  caption { caption-side: top; font-weight: bold; padding: 6px; }
+</style>
+</head>
+<body>
+<h1>Tables</h1>
+<table class="data">
+<caption>Quarterly figures (border-collapse, zebra striping via :nth-child)</caption>
+<thead><tr><th>Region<th>Q1<th>Q2<th>Q3<th>Q4</tr></thead>
+<tbody>
+<tr><td>North<td class=num>1,204<td class=num>1,390<td class=num>1,501<td class=num>1,822
+<tr><td>South<td class=num>982<td class=num>1,045<td class=num>1,120<td class=num>1,300
+<tr><td>East<td class=num>1,500<td class=num>1,480<td class=num>1,610<td class=num>1,700
+<tr><td>West<td class=num>870<td class=num>910<td class=num>1,005<td class=num>1,090
+</tbody>
+</table>
+
+<h2>colspan / rowspan with legacy attributes</h2>
+<table border="1" cellpadding="6" cellspacing="0" bgcolor="#fffbeb">
+<tr><th colspan="3" bgcolor="#fde68a">Spans three columns</th></tr>
+<tr><td rowspan="2" valign="middle" bgcolor="#fef3c7">Spans<br>two rows</td><td>B1</td><td align="right">C1</td></tr>
+<tr><td>B2</td><td align="center">C2 wider content here</td></tr>
+<tr><td>A4</td><td colspan="2" align="center"><font color="#b45309" size="4">font size=4</font></td></tr>
+</table>
+
+<h2>Layout table (1990s style)</h2>
+<table width="100%" cellspacing="0" cellpadding="10">
+<tr>
+<td width="160" valign="top" bgcolor="#e0e7ff"><b>Menu</b><br><a href="about:home">Home</a><br><a href="about:demo">Showcase</a><br><a href="about:forms">Forms</a></td>
+<td valign="top">The main column takes the rest of the width. Automatic table layout computes each column's minimum and maximum content widths and distributes the available space between them, just like CSS 2.1 §17.5.2 describes.</td>
+</tr>
+</table>
+<p><a href="about:home">← Home</a></p>
+</body>
+</html>
+</script>
+
+<script type="text/plain" id="forms-page"><!DOCTYPE html>
+<html>
+<head>
+<title>Forms</title>
+<style>
+  body { font: 15px/1.5 sans-serif; margin: 24px; max-width: 640px; }
+  fieldset { border: 1px solid #cbd5e1; border-radius: 6px; margin-bottom: 16px; }
+  legend { font-weight: bold; }
+  label { display: block; margin: 8px 0 2px; }
+  .inline label { display: inline; margin-right: 12px; }
+  input[type=text], input[type=password], select, textarea { width: 100%; box-sizing: border-box; padding: 6px; border: 1px solid #94a3b8; border-radius: 4px; font-size: 15px; }
+  button, input[type=submit] { background: #2563eb; color: white; border: 0; border-radius: 4px; padding: 8px 18px; font-size: 15px; }
+  .result { background: #ecfdf5; border: 1px solid #10b981; border-radius: 6px; padding: 10px 14px; margin-bottom: 18px; }
+  table.kv { border-collapse: collapse; margin-top: 6px; }
+  table.kv td { border-top: 1px solid #a7f3d0; padding: 3px 12px 3px 0; }
+</style>
+</head>
+<body>
+<h1>Forms</h1>
+<!--RESULT-->
+<p>Click a field to edit it. Submitting serialises the form inside the engine and navigates to the result.</p>
+<form action="about:forms" method="get">
+<fieldset><legend>Account</legend>
+<label>Name</label><input type="text" name="name" placeholder="Ada Lovelace">
+<label>Password</label><input type="password" name="pw" value="secret">
+<label>Language</label>
+<select name="lang"><option value="rust" selected>Rust</option><option value="c">C</option><option value="zig">Zig</option></select>
+</fieldset>
+<fieldset class="inline"><legend>Options</legend>
+<label><input type="checkbox" name="news" value="yes" checked> Newsletter</label>
+<label><input type="radio" name="plan" value="free" checked> Free</label>
+<label><input type="radio" name="plan" value="pro"> Pro</label>
+</fieldset>
+<label>Message</label>
+<textarea name="msg" rows="3">Hello &amp; welcome</textarea>
+<p><input type="submit" value="Submit (GET)"> <button type="submit" formmethod="post" name="via" value="post-button">Submit (POST)</button></p>
+</form>
+<p><a href="about:home">← Home</a></p>
+</body>
+</html>
+</script>
+
+<script src="browser.js"></script>
+</body>
+</html>
