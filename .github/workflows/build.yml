@@ -1,0 +1,93 @@
+name: build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # needed only to attach files to a GitHub Release on tags
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit tests (engine runs natively too)
+        run: cargo test -p engine
+      - name: Relay compiles
+        run: cargo build -p relay
+
+  web:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Build wasm engine, relay and single-file page
+        run: ./build.sh
+      - name: Bundle the web folder
+        run: |
+          mkdir -p out
+          cp -r web out/web
+          cp dist/browser.html out/
+          cp target/release/relay out/relay-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rwb-web
+          path: out/
+
+  relay:
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            bin: relay
+            name: relay-linux-x86_64
+          - os: macos-latest
+            bin: relay
+            name: relay-macos-arm64
+          - os: windows-latest
+            bin: relay.exe
+            name: relay-windows-x86_64.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p relay --release
+      - name: Rename binary
+        shell: bash
+        run: cp target/release/${{ matrix.bin }} ${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.name }}
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [web, relay]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Package
+        run: |
+          cd artifacts
+          (cd rwb-web && zip -qr ../rwb-web.zip .)
+          ls -R
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/rwb-web.zip
+            artifacts/rwb-web/browser.html
+            artifacts/relay-*/relay-*
