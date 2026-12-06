@@ -274,6 +274,8 @@ pub struct Style {
     pub border_spacing: f32,
     pub custom: CustomProps,
     pub cursor_pointer: bool,
+    /// `color-scheme` includes `dark`
+    pub color_scheme_dark: bool,
     /// Decorations propagated from ancestors (underline=1, overline=2, line-through=4) and their colour.
     pub deco_inherited: u8,
     pub deco_color: Color,
@@ -349,6 +351,7 @@ impl Style {
             border_spacing: 0.0,
             custom: Rc::new(BTreeMap::new()),
             cursor_pointer: false,
+            color_scheme_dark: false,
             deco_inherited: 0,
             deco_color: Color::BLACK,
             display: Display::Inline,
@@ -424,6 +427,7 @@ impl Style {
         s.border_spacing = parent.border_spacing;
         s.custom = parent.custom.clone();
         s.cursor_pointer = parent.cursor_pointer;
+        s.color_scheme_dark = parent.color_scheme_dark;
         // text-decoration is not inherited but propagates to in-flow descendants.
         s.deco_inherited = parent.deco_inherited | parent.text_decoration;
         s.deco_color = if parent.text_decoration != 0 { parent.text_decoration_color.unwrap_or(parent.color) } else { parent.deco_color };
@@ -772,6 +776,7 @@ pub struct StyleSheets {
     by_tag: BTreeMap<String, Vec<usize>>,
     universal: Vec<usize>,
     dirty: bool,
+    has_hover: bool,
 }
 
 struct Matched<'a> {
@@ -791,6 +796,7 @@ impl StyleSheets {
             by_tag: BTreeMap::new(),
             universal: Vec::new(),
             dirty: true,
+            has_hover: false,
         }
     }
 
@@ -799,7 +805,23 @@ impl StyleSheets {
         self.dirty = true;
     }
 
+    /// Does any rule depend on :hover? (lets the host skip restyling on mouse moves)
+    pub fn has_hover(&mut self) -> bool {
+        if self.dirty {
+            self.build_index();
+        }
+        self.has_hover
+    }
+
     fn build_index(&mut self) {
+        fn sel_hover(s: &Selector) -> bool {
+            s.parts.iter().any(|(c, _)| c.pseudos.iter().any(|p| match p {
+                Pseudo::Hover => true,
+                Pseudo::Not(l) | Pseudo::Is(l) => l.iter().any(sel_hover),
+                _ => false,
+            }))
+        }
+        self.has_hover = self.sheets.iter().any(|(_, sh)| sh.rules.iter().any(|r| r.selectors.iter().any(sel_hover)));
         self.entries.clear();
         self.by_id.clear();
         self.by_class.clear();
@@ -833,6 +855,10 @@ pub struct MatchEnv<'a> {
     pub dom: &'a Dom,
     pub vw: f32,
     pub vh: f32,
+    /// User prefers a dark colour scheme (prefers-color-scheme).
+    pub dark: bool,
+    /// The hovered element and its ancestors (:hover).
+    pub hover: &'a [NodeId],
 }
 
 fn media_matches(list: &[MediaQueryList], env: &MatchEnv) -> bool {
@@ -867,7 +893,7 @@ fn eval_mq(q: &MediaQuery, env: &MatchEnv) -> bool {
                 _ => (env.vh - l).abs() < 0.5,
             }),
             "orientation" => val.as_ref().and_then(|v| single_ident(v)).map(|o| (o == "landscape") == (env.vw > env.vh)),
-            "prefers-color-scheme" => val.as_ref().and_then(|v| single_ident(v)).map(|o| o == "light"),
+            "prefers-color-scheme" => val.as_ref().and_then(|v| single_ident(v)).map(|o| o == if env.dark { "dark" } else { "light" }),
             "prefers-reduced-motion" => val.as_ref().and_then(|v| single_ident(v)).map(|o| o == "no-preference"),
             "hover" | "any-hover" => val.as_ref().and_then(|v| single_ident(v)).map(|o| o == "hover").or(Some(true)),
             "pointer" | "any-pointer" => val.as_ref().and_then(|v| single_ident(v)).map(|o| o == "fine").or(Some(true)),
@@ -934,7 +960,8 @@ fn nth(a: i32, b: i32, pos: i32) -> bool {
     d % a == 0 && d / a >= 0
 }
 
-fn compound_matches(dom: &Dom, el: NodeId, c: &Compound) -> bool {
+fn compound_matches(env: &MatchEnv, el: NodeId, c: &Compound) -> bool {
+    let dom = env.dom;
     let e = match dom.elem(el) {
         Some(e) => e,
         None => return false,
@@ -962,6 +989,7 @@ fn compound_matches(dom: &Dom, el: NodeId, c: &Compound) -> bool {
     for p in &c.pseudos {
         let ok = match p {
             Pseudo::Never | Pseudo::Has => false,
+            Pseudo::Hover => env.hover.contains(&el),
             Pseudo::Link => matches!(e.name.as_str(), "a" | "area") && e.attr("href").is_some(),
             Pseudo::Root => dom.nodes[el].parent == Some(Dom::ROOT),
             Pseudo::Empty => dom.nodes[el].children.iter().all(|&c| match &dom.nodes[c].data {
@@ -1000,8 +1028,8 @@ fn compound_matches(dom: &Dom, el: NodeId, c: &Compound) -> bool {
                     _ => false,
                 }
             }
-            Pseudo::Not(list) => !list.iter().any(|s| selector_matches(dom, el, s)),
-            Pseudo::Is(list) => list.iter().any(|s| selector_matches(dom, el, s)),
+            Pseudo::Not(list) => !list.iter().any(|s| selector_matches(env, el, s)),
+            Pseudo::Is(list) => list.iter().any(|s| selector_matches(env, el, s)),
         };
         if !ok {
             return false;
@@ -1010,12 +1038,13 @@ fn compound_matches(dom: &Dom, el: NodeId, c: &Compound) -> bool {
     true
 }
 
-pub fn selector_matches(dom: &Dom, el: NodeId, sel: &Selector) -> bool {
-    matches_from(dom, el, &sel.parts, 0)
+pub fn selector_matches(env: &MatchEnv, el: NodeId, sel: &Selector) -> bool {
+    matches_from(env, el, &sel.parts, 0)
 }
 
-fn matches_from(dom: &Dom, el: NodeId, parts: &[(Compound, Combinator)], i: usize) -> bool {
-    if !compound_matches(dom, el, &parts[i].0) {
+fn matches_from(env: &MatchEnv, el: NodeId, parts: &[(Compound, Combinator)], i: usize) -> bool {
+    let dom = env.dom;
+    if !compound_matches(env, el, &parts[i].0) {
         return false;
     }
     if i + 1 == parts.len() {
@@ -1024,7 +1053,7 @@ fn matches_from(dom: &Dom, el: NodeId, parts: &[(Compound, Combinator)], i: usiz
     let comb = parts[i].1;
     match comb {
         Combinator::Child => match dom.nodes[el].parent {
-            Some(p) if dom.elem(p).is_some() => matches_from(dom, p, parts, i + 1),
+            Some(p) if dom.elem(p).is_some() => matches_from(env, p, parts, i + 1),
             _ => false,
         },
         Combinator::Descendant => {
@@ -1033,7 +1062,7 @@ fn matches_from(dom: &Dom, el: NodeId, parts: &[(Compound, Combinator)], i: usiz
                 if dom.elem(p).is_none() {
                     return false;
                 }
-                if matches_from(dom, p, parts, i + 1) {
+                if matches_from(env, p, parts, i + 1) {
                     return true;
                 }
                 cur = dom.nodes[p].parent;
@@ -1043,9 +1072,9 @@ fn matches_from(dom: &Dom, el: NodeId, parts: &[(Compound, Combinator)], i: usiz
         Combinator::NextSibling | Combinator::SubsequentSibling => {
             let (sibs, idx) = element_siblings(dom, el);
             if comb == Combinator::NextSibling {
-                idx > 0 && matches_from(dom, sibs[idx - 1], parts, i + 1)
+                idx > 0 && matches_from(env, sibs[idx - 1], parts, i + 1)
             } else {
-                (0..idx).rev().any(|k| matches_from(dom, sibs[k], parts, i + 1))
+                (0..idx).rev().any(|k| matches_from(env, sibs[k], parts, i + 1))
             }
         }
     }
@@ -1120,11 +1149,11 @@ impl Resolver {
     }
 
     /// Compute styles for every element in the document.
-    pub fn compute_all(&mut self, dom: &Dom, vw: f32, vh: f32) -> Vec<Option<ComputedSet>> {
+    pub fn compute_all(&mut self, dom: &Dom, vw: f32, vh: f32, dark: bool, hover: &[NodeId]) -> Vec<Option<ComputedSet>> {
         if self.sheets.dirty {
             self.sheets.build_index();
         }
-        let env = MatchEnv { dom, vw, vh };
+        let env = MatchEnv { dom, vw, vh, dark, hover };
         let mut media_cache: Vec<Option<bool>> = vec![None; self.sheets.entries.len()];
         let mut out: Vec<Option<ComputedSet>> = (0..dom.nodes.len()).map(|_| None).collect();
         let root_style = Style::initial();
@@ -1195,7 +1224,7 @@ impl Resolver {
                     continue;
                 }
             }
-            if !selector_matches(dom, el, sel) {
+            if !selector_matches(env, el, sel) {
                 continue;
             }
             let rank = if *origin == Origin::UserAgent { 0 } else { 2 };
@@ -1884,6 +1913,7 @@ fn copy_prop(dst: &mut Style, src: &Style, name: &str) {
         "row-gap" => dst.row_gap = src.row_gap,
         "column-gap" => dst.column_gap = src.column_gap,
         "cursor" => dst.cursor_pointer = src.cursor_pointer,
+        "color-scheme" => dst.color_scheme_dark = src.color_scheme_dark,
         _ => {
             for side in SIDES {
                 let i = side_index(side);
@@ -1906,7 +1936,7 @@ fn copy_prop(dst: &mut Style, src: &Style, name: &str) {
 const INHERITED: &[&str] = &[
     "color", "font-weight", "font-style", "font-variant", "font-family", "line-height", "text-align", "text-transform", "white-space",
     "text-indent", "letter-spacing", "word-spacing", "list-style-type", "list-style-position", "list-style-image", "visibility",
-    "border-collapse", "border-spacing", "cursor",
+    "border-collapse", "border-spacing", "cursor", "color-scheme",
 ];
 
 fn set_property(st: &mut Style, parent: &Style, name: &str, v: &[CV], ctx: &Ctx) {
@@ -2123,6 +2153,7 @@ fn set_property(st: &mut Style, parent: &Style, name: &str, v: &[CV], ctx: &Ctx)
             }
         }
         "cursor" => st.cursor_pointer = id.as_deref() == Some("pointer"),
+        "color-scheme" => st.color_scheme_dark = w.iter().any(|c| ident(c).as_deref() == Some("dark")),
         "display" => {
             let ids: Vec<String> = w.iter().filter_map(|c| ident(c)).collect();
             let has = |s: &str| ids.iter().any(|x| x == s);
@@ -2671,6 +2702,19 @@ fn presentational_hints(dom: &Dom, el: NodeId) -> Vec<Declaration> {
     }
     parse_inline_style(&css)
 }
+
+/// Applied on top of UA_CSS when the user prefers dark and the page opts in
+/// via `color-scheme` (CSS Color Adjust 1).
+pub const UA_DARK_CSS: &str = r#"
+html { color: #e8e6e3; background-color: #121212; }
+a:link { color: #8ab4f8; }
+a:visited { color: #c58af9; }
+input, textarea, select, button { color: #e8e6e3; }
+input, textarea { background-color: #1e1e1e; border-color: #555; }
+button, input[type=submit i], input[type=button i], input[type=reset i], select { background-color: #2d2d2d; border-color: #555; }
+hr { color: #555; }
+mark { background-color: #8a7a00; color: #fff; }
+"#;
 
 pub const UA_CSS: &str = r#"
 html, address, blockquote, body, center, dialog, div, figure, figcaption, footer, form, header, hr, legend, listing, main, p, plaintext, pre, search, xmp, details, summary, article, aside, h1, h2, h3, h4, h5, h6, hgroup, nav, section, dir, dd, dl, dt, menu, ol, ul, fieldset, optgroup, frameset, frame { display: block; }

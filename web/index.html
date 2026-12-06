@@ -3,27 +3,37 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>RustWasm Browser</title>
 <style>
-  :root { --chrome: #f1f0ee; --line: #d6d3ce; --ink: #22211f; --muted: #6f6b65; --accent: #c2410c; }
+  :root { --chrome: #f1f0ee; --line: #d6d3ce; --ink: #22211f; --muted: #6f6b65; --accent: #c2410c; --field: #fff; --hover: #e3e1dd; --menu: #fff; --disabled: #b5b1aa; }
+  @media (prefers-color-scheme: dark) {
+    :root { --chrome: #232220; --line: #3b3936; --ink: #ecebe8; --muted: #a29e97; --accent: #fb923c; --field: #171615; --hover: #34322f; --menu: #2b2a27; --disabled: #5d5a55; }
+  }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; font: 13px/1.3 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: var(--chrome); }
+  #bar, #foot { user-select: none; -webkit-user-select: none; }
   #app { display: flex; flex-direction: column; height: 100%; }
   #bar { display: flex; align-items: center; gap: 6px; padding: 7px 10px; border-bottom: 1px solid var(--line); background: var(--chrome); }
   #bar button { width: 30px; height: 30px; border: 1px solid transparent; border-radius: 7px; background: transparent; font-size: 16px; color: var(--ink); cursor: pointer; display: grid; place-items: center; }
-  #bar button:hover:not(:disabled) { background: #e3e1dd; }
-  #bar button:disabled { color: #b5b1aa; cursor: default; }
+  #bar button:hover:not(:disabled) { background: var(--hover); }
+  #bar button:disabled { color: var(--disabled); cursor: default; }
   #nav { flex: 1; display: flex; }
-  #addr { flex: 1; height: 32px; border: 1px solid var(--line); border-radius: 8px; padding: 0 12px; font: 13px ui-monospace, "SF Mono", Menlo, Consolas, monospace; background: #fff; color: var(--ink); outline: none; }
+  #addr { flex: 1; height: 32px; border: 1px solid var(--line); border-radius: 8px; padding: 0 12px; font: 13px ui-monospace, "SF Mono", Menlo, Consolas, monospace; background: var(--field); color: var(--ink); outline: none; }
   #addr:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(194,65,12,.15); }
   #brand { font-weight: 650; letter-spacing: .02em; color: var(--accent); padding: 0 4px 0 2px; white-space: nowrap; }
-  #view { position: relative; flex: 1; overflow: auto; background: #fff; }
+  #view { position: relative; flex: 1; overflow: auto; background: var(--field); user-select: none; -webkit-user-select: none; }
   #canvas { position: sticky; top: 0; left: 0; display: block; }
   #spacer { position: absolute; top: 0; left: 0; width: 1px; pointer-events: none; }
   #foot { display: flex; gap: 14px; align-items: center; padding: 3px 10px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; min-height: 22px; }
   #status { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   #mode { white-space: nowrap; cursor: help; }
   #perf { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  #ctx { display: none; position: fixed; z-index: 20; min-width: 200px; padding: 4px; background: var(--menu); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.22); }
+  #ctx button { display: block; width: 100%; text-align: left; padding: 6px 12px; border: 0; border-radius: 5px; background: none; color: inherit; font: inherit; cursor: default; }
+  #ctx button:hover:not(:disabled) { background: var(--accent); color: #fff; }
+  #ctx button:disabled { color: var(--disabled); }
+  #ctx .sep { height: 1px; margin: 4px 6px; background: var(--line); }
   .overlay { position: absolute; z-index: 5; margin: 0; border: 2px solid var(--accent); border-radius: 2px; font: 13.333px sans-serif; padding: 1px 3px; background: #fff; }
 </style>
 </head>
@@ -45,6 +55,7 @@
 <script type="text/plain" id="home-page"><!DOCTYPE html>
 <html>
 <head>
+<meta name="color-scheme" content="light dark">
 <title>Start page</title>
 <style>
   body { font-family: Georgia, "Times New Roman", serif; margin: 0; color: #222; background: #fbfaf7; }
@@ -62,6 +73,19 @@
   table.pipe td { border-bottom: 1px solid #eee; padding: 7px 8px; vertical-align: top; }
   table.pipe td:first-child { color: #c2410c; white-space: nowrap; font-weight: bold; width: 1%; }
   .note { background: #fff7ed; border-left: 4px solid #fb923c; padding: 10px 14px; font: 14px/1.5 sans-serif; color: #7c2d12; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #161514; color: #e7e5e1; }
+    .lede { color: #b3afa8; }
+    h2 { border-color: #34312c; color: #8f8a82; }
+    ul.cards li { background: #1f1e1c; border-color: #34312c; }
+    ul.cards a { color: #fb923c; }
+    ul.cards p { color: #a8a39b; }
+    code { background: #2a2825; }
+    table.pipe td { border-color: #2c2a27; }
+    table.pipe td:first-child { color: #fb923c; }
+    .note { background: #2a1d12; border-color: #c2410c; color: #fdba74; }
+    h1 span { color: #fb923c; }
+  }
 </style>
 </head>
 <body>
@@ -77,6 +101,7 @@
   <li><a href="data:text/html;charset=utf-8,%3Ch1%20style%3D%22color%3Ateal%22%3EHello%20from%20a%20data%3A%20URL%3C%2Fh1%3E%3Cp%3ERFC%202397%2C%20decoded%20by%20the%20engine.%3C%2Fp%3E%3Cp%3E%3Ca%20href%3D%22about%3Ahome%22%3EBack%3C%2Fa%3E%3C%2Fp%3E">A data: URL</a><p>Decoded per RFC 2397 inside the engine.</p></li>
   <li><a href="view-source:about:demo">View source</a><p>Prefix any address with <code>view-source:</code></p></li>
   <li><a href="http://info.cern.ch/hypertext/WWW/TheProject.html">The first website</a><p>A real http:// site (needs the relay, see below).</p></li>
+  <li><a href="https://example.com/">An https:// site</a><p>TLS via the relay; the engine still writes the HTTP.</p></li>
 </ul>
 
 <h2>Pipeline</h2>
@@ -89,6 +114,9 @@
 <tr><td>Layout</td><td>Normal flow with margin collapsing, inline formatting with line breaking and text-align, floats, relative / absolute / fixed positioning, lists, tables (CSS 2.1 §17), flexbox</td></tr>
 </table>
 
+<h2>Using it</h2>
+<p style="font: 15px/1.6 sans-serif">Drag to select text, double-click a word, triple-click a line, <code>Ctrl/⌘+A</code> to select all and <code>Ctrl/⌘+C</code> to copy. Right-click for a context menu (open links in new tabs, copy link addresses, view source, save the page). Your browser's own back and forward buttons work, and the page follows your system's light or dark setting.</p>
+
 <h2>Networking</h2>
 <p class="note">A web page cannot open raw TCP sockets, so there are two modes (see the bottom-right corner).
 With the bundled <b>relay</b> running, the Rust engine writes each HTTP/1.1 request itself and parses the raw response bytes; the relay just pipes them over TCP. Without it, http(s) pages load through the host browser's <code>fetch()</code>, which only works for servers that allow cross-origin requests.</p>
@@ -100,6 +128,7 @@ With the bundled <b>relay</b> running, the Rust engine writes each HTTP/1.1 requ
 <script type="text/plain" id="demo-page"><!DOCTYPE html>
 <html>
 <head>
+<meta name="color-scheme" content="light dark">
 <title>CSS showcase</title>
 <style>
   :root { --brand: #2563eb; --soft: #eff6ff; }
@@ -132,6 +161,18 @@ With the bundled <b>relay</b> running, the Rust engine writes each HTTP/1.1 requ
   q { color: #475569; }
   .ib { display: inline-block; width: 30%; vertical-align: top; background: #fef3c7; margin: 0 1% 8px 0; padding: 8px; box-sizing: border-box; }
   @media (max-width: 600px) { .row { flex-direction: column; } header nav { display: none; } }
+  @media (prefers-color-scheme: dark) {
+    :root { --brand: #60a5fa; --soft: #172033; }
+    body { color: #e5e7eb; background: #111318; }
+    .row > div { background: #1d2027; border-color: #374151; }
+    .centered { background: #10261d; }
+    .box { background-color: #1c1b1a; border-color: #57534e; }
+    .corner { background: #111318; border-color: #57534e; }
+    .ib { background: #2a2410; }
+    q { color: #94a3b8; }
+    .nudge { color: #c4b5fd; }
+  }
+  a:hover { color: #dc2626; }
 </style>
 </head>
 <body>
@@ -185,6 +226,7 @@ With the bundled <b>relay</b> running, the Rust engine writes each HTTP/1.1 requ
 <script type="text/plain" id="tables-page"><!DOCTYPE html>
 <html>
 <head>
+<meta name="color-scheme" content="light dark">
 <title>Tables</title>
 <style>
   body { font: 15px/1.4 sans-serif; margin: 24px; }
@@ -194,6 +236,14 @@ With the bundled <b>relay</b> running, the Rust engine writes each HTTP/1.1 requ
   table.data tbody tr:nth-child(even) { background: #f1f5f9; }
   table.data td.num { text-align: right; font-family: monospace; }
   caption { caption-side: top; font-weight: bold; padding: 6px; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #111318; color: #e5e7eb; }
+    table.data th, table.data td { border-color: #374151; }
+    table.data tbody tr:nth-child(even) { background: #1a1d24; }
+    table[bgcolor], td[bgcolor], th[bgcolor] { color: #1f2937; }
+    td[bgcolor] a { color: #1d4ed8; }
+  }
+  table.data tbody tr:hover { background: #fde68a; color: #111; }
 </style>
 </head>
 <body>
@@ -232,6 +282,7 @@ With the bundled <b>relay</b> running, the Rust engine writes each HTTP/1.1 requ
 <script type="text/plain" id="forms-page"><!DOCTYPE html>
 <html>
 <head>
+<meta name="color-scheme" content="light dark">
 <title>Forms</title>
 <style>
   body { font: 15px/1.5 sans-serif; margin: 24px; max-width: 640px; }
@@ -244,6 +295,14 @@ With the bundled <b>relay</b> running, the Rust engine writes each HTTP/1.1 requ
   .result { background: #ecfdf5; border: 1px solid #10b981; border-radius: 6px; padding: 10px 14px; margin-bottom: 18px; }
   table.kv { border-collapse: collapse; margin-top: 6px; }
   table.kv td { border-top: 1px solid #a7f3d0; padding: 3px 12px 3px 0; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #111318; color: #e5e7eb; }
+    fieldset { border-color: #374151; }
+    input[type=text], input[type=password], select, textarea { background: #1a1d24; color: #e5e7eb; border-color: #4b5563; }
+    .result { background: #0f2a20; border-color: #059669; }
+    table.kv td { border-color: #065f46; }
+  }
+  button:hover, input[type=submit]:hover { background: #1d4ed8; }
 </style>
 </head>
 <body>

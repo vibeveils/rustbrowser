@@ -34,7 +34,7 @@ fn is_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
-pub fn build_request(method: &str, url: &Url, body: &[u8], content_type: &str) -> Vec<u8> {
+pub fn build_request(method: &str, url: &Url, body: &[u8], content_type: &str, cookie: Option<&str>) -> Vec<u8> {
     let mut s = String::new();
     s.push_str(method);
     s.push(' ');
@@ -50,6 +50,12 @@ pub fn build_request(method: &str, url: &Url, body: &[u8], content_type: &str) -
     s.push_str("Accept-Language: en\r\n");
     // We do not implement content codings; ask for identity (RFC 9110 §12.5.3).
     s.push_str("Accept-Encoding: identity\r\n");
+    if let Some(c) = cookie {
+        // RFC 6265 §5.4
+        s.push_str("Cookie: ");
+        s.push_str(c);
+        s.push_str("\r\n");
+    }
     // One request per connection keeps the relay trivial (RFC 9112 §9.6).
     s.push_str("Connection: close\r\n");
     if method != "GET" && method != "HEAD" {

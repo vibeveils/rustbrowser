@@ -58,8 +58,9 @@ const addr = $('addr'), statusEl = $('status'), modeEl = $('mode');
 
 const state = {
   relay: false,
-  history: [],
-  index: -1,
+  relayTls: false,
+  hist: { idx: 0, max: 0, list: [], native: true }, // session history (mirrors window.history)
+  lastLayoutMs: 0,
   url: 'about:home',
   docHeight: 0,
   docWidth: 0,
@@ -113,15 +114,17 @@ async function fetchRaw(url, method = 'GET', body = null, ctype = '', wantBytes 
     if (wantBytes) { W.take_body(); return { status: 200, contentType: ct, bytes: outBytes() }; }
     return { status: 200, contentType: ct };
   }
-  if (info.scheme === 'http' && state.relay) {
-    const req = call('http_build', method, url, body || new Uint8Array(0), ctype || '') === 0 ? outBytes() : null;
+  if (useRelay(info)) {
+    const now = Date.now() / 1000;
+    const req = call('http_build', method, url, body || new Uint8Array(0), ctype || '', now) === 0 ? outBytes() : null;
     if (!req) throw new Error(outStr());
-    const r = await fetch(`/__relay?host=${encodeURIComponent(info.host)}&port=${info.port}`, {
+    const tls = info.scheme === 'https' ? '&tls=1' : '';
+    const r = await fetch(`/__relay?host=${encodeURIComponent(info.host)}&port=${info.port}${tls}`, {
       method: 'POST', headers: { 'X-Relay': '1', 'Content-Type': 'application/octet-stream' }, body: req,
     });
     if (!r.ok) throw new Error(await r.text());
     const raw = new Uint8Array(await r.arrayBuffer());
-    if (call('http_parse', raw, method) !== 0) throw new Error('Bad HTTP response: ' + outStr());
+    if (call('http_parse', raw, method, url, Date.now() / 1000) !== 0) throw new Error('Bad HTTP response: ' + outStr());
     const meta = outJSON();
     if (wantBytes) { W.take_body(); meta.bytes = outBytes(); }
     return meta;
@@ -134,6 +137,10 @@ async function fetchRaw(url, method = 'GET', body = null, ctype = '', wantBytes 
   const res = { status: r.status, contentType: ct, finalUrl: r.url };
   if (wantBytes) res.bytes = bytes; else call('set_body', bytes, ct);
   return res;
+}
+
+function useRelay(info) {
+  return state.relay && (info.scheme === 'http' || (info.scheme === 'https' && state.relayTls));
 }
 
 function finishLocal(bytes, ct, wantBytes) {
@@ -172,6 +179,7 @@ async function navigate(url, { method = 'GET', body = null, ctype = '', push = t
     const cur = outJSON();
     if (t.fragment && t.nofrag === cur.nofrag && state.loaded) {
       if (push) pushHistory(t.href);
+      else replaceHistory(t.href);
       state.url = t.href; addr.value = t.href;
       scrollToFragment(t.fragment);
       return;
@@ -205,8 +213,10 @@ async function navigate(url, { method = 'GET', body = null, ctype = '', push = t
   state.url = viewSource ? url : finalUrl;
   addr.value = state.url;
   document.title = doc.title + ' — RustWasm Browser';
-  if (push) pushHistory(state.url, method === 'GET');
+  if (push) pushHistory(state.url);
+  else replaceHistory(state.url, scroll);
   state.images.clear();
+  clearSelection();
   relayout(true);
   view.scrollTop = scroll; view.scrollLeft = 0;
   state.loaded = true;
@@ -224,26 +234,70 @@ function normalizeInput(s) {
   return 'http://' + s;
 }
 
+// Session history lives in the host page's history (pushState + #url), so the
+// host browser's own back/forward buttons, keys and gestures work. If the
+// History API is unavailable (e.g. a sandboxed frame) an internal list is used.
+function histEntry(url, scroll = 0) { return { rwb: 1, url, idx: state.hist.idx, scroll }; }
+function hashFor(url) { return '#' + encodeURIComponent(url).replace(/%3A/g, ':').replace(/%2F/g, '/'); }
+
+function saveScroll() {
+  const h = state.hist;
+  if (h.list[h.idx]) h.list[h.idx].scroll = view.scrollTop;
+  if (!h.native) return;
+  try {
+    const cur = history.state;
+    if (cur && cur.rwb) history.replaceState({ ...cur, scroll: view.scrollTop }, '', location.href);
+  } catch (e) { /* ignore */ }
+}
+
 function pushHistory(url) {
-  state.history = state.history.slice(0, state.index + 1);
-  state.history.push({ url, scroll: 0 });
-  state.index = state.history.length - 1;
+  saveScroll();
+  const h = state.hist;
+  h.idx += 1; h.max = h.idx;
+  h.list.length = h.idx; h.list.push({ url, scroll: 0 });
+  if (h.native) {
+    try { history.pushState(histEntry(url), '', hashFor(url)); } catch (e) { h.native = false; }
+  }
+  updateNav();
+}
+
+function replaceHistory(url, scroll = 0) {
+  const h = state.hist;
+  h.list[h.idx] = { url, scroll };
+  if (h.native) {
+    try { history.replaceState(histEntry(url, scroll), '', hashFor(url)); } catch (e) { h.native = false; }
+  }
   updateNav();
 }
 
 function updateNav() {
-  $('back').disabled = state.index <= 0;
-  $('fwd').disabled = state.index >= state.history.length - 1;
+  $('back').disabled = state.hist.idx <= 0;
+  $('fwd').disabled = state.hist.idx >= state.hist.max;
 }
 
 function go(delta) {
-  const i = state.index + delta;
-  if (i < 0 || i >= state.history.length) return;
-  state.history[state.index].scroll = view.scrollTop;
-  state.index = i;
+  const h = state.hist;
+  const i = h.idx + delta;
+  if (i < 0 || i > h.max) return;
+  saveScroll();
+  if (h.native) { history.go(delta); return; }
+  h.idx = i;
   updateNav();
-  navigate(state.history[i].url, { push: false, scroll: state.history[i].scroll });
+  navigate(h.list[i].url, { push: false, scroll: h.list[i].scroll });
 }
+
+window.addEventListener('popstate', (e) => {
+  const st = e.state;
+  if (st && st.rwb) {
+    state.hist.idx = st.idx;
+    if (st.idx > state.hist.max) state.hist.max = st.idx;
+    updateNav();
+    navigate(st.url, { push: false, scroll: st.scroll || 0 });
+  } else if (location.hash.length > 1) {
+    // the user edited the #url in the host address bar
+    navigate(decodeURIComponent(location.hash.slice(1)));
+  }
+});
 
 function scrollToFragment(frag) {
   const y = call('anchor_y', frag);
@@ -252,7 +306,7 @@ function scrollToFragment(frag) {
 
 function errorPage(url, msg, hint) {
   const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-  return `<!doctype html><title>Problem loading page</title><body style="font-family:sans-serif;margin:40px;color:#333">
+  return `<!doctype html><title>Problem loading page</title><meta name="color-scheme" content="light dark"><style>body{font-family:sans-serif;margin:40px;color:#333}@media (prefers-color-scheme:dark){body{color:#ddd}}</style><body>
 <h1 style="font-weight:normal;color:#b00">Problem loading page</h1><p><b>${esc(url)}</b></p><p><code>${esc(msg)}</code></p><p>${esc(hint)}</p>
 <p><a href="about:home">Back to the start page</a></p>`;
 }
@@ -287,7 +341,7 @@ async function loadImage(url, id) {
   try {
     let img;
     const info = call('url_parse', url) === 0 ? outJSON() : null;
-    if (info && (info.scheme === 'data' || (info.scheme === 'http' && state.relay))) {
+    if (info && (info.scheme === 'data' || useRelay(info))) {
       const res = await fetchFollow(url, 'GET', null, '', true);
       if (res.status >= 400) throw new Error('HTTP ' + res.status);
       img = await createImageBitmap(new Blob([res.bytes], { type: res.contentType || '' }));
@@ -317,12 +371,14 @@ function relayout() {
   const w = view.clientWidth, h = view.clientHeight;
   const t0 = performance.now();
   W.layout(w, h);
+  sel.runs = null;
   W.doc_info();
   const info = outJSON();
   state.docHeight = info.height; state.docWidth = info.width; state.bg = info.bg;
   spacer.style.height = Math.max(info.height, h) + 'px';
   spacer.style.width = Math.max(info.width, w) + 'px';
-  $('perf').textContent = `layout ${(performance.now() - t0).toFixed(0)} ms`;
+  state.lastLayoutMs = performance.now() - t0;
+  $('perf').textContent = `layout ${state.lastLayoutMs.toFixed(0)} ms`;
   draw();
 }
 
@@ -397,6 +453,7 @@ function paint() {
     }
   }
   while (clipDepth-- > 0) ctx.restore();
+  paintSelection(sy, sy + h);
   if (state.overlay) positionOverlay();
 }
 
@@ -464,30 +521,310 @@ function docPoint(ev) {
   return [ev.clientX - r.left + view.scrollLeft, ev.clientY - r.top + view.scrollTop];
 }
 
-view.addEventListener('mousemove', (ev) => {
-  if (!W) return;
+function isPage(t) { return t === canvas || t === spacer || t === view; }
+
+// ------------------------------------------------------------------ text selection
+// The engine exposes every painted text run; selection is a (run, offset)
+// anchor/focus pair over those runs in paint order.
+
+const sel = { runs: null, anchor: null, focus: null, dragging: false, down: null };
+const selCtx = document.createElement('canvas').getContext('2d');
+
+function runs() {
+  if (!sel.runs) {
+    W.text_runs();
+    sel.runs = outJSON().map((r) => ({ x: r[0], y: r[1], w: r[2], font: r[3], text: r[4], ls: r[5], fs: fontSize(r[3]) }));
+  }
+  return sel.runs;
+}
+
+function prefixW(r, n) {
+  if (n <= 0) return 0;
+  if (n >= r.text.length) return r.w;
+  selCtx.font = r.font;
+  if ('letterSpacing' in selCtx) selCtx.letterSpacing = r.ls ? r.ls + 'px' : '0px';
+  return selCtx.measureText(r.text.slice(0, n)).width;
+}
+
+function runBox(r) { return [r.y - r.fs * 0.95, r.y + r.fs * 0.3]; }
+
+function overText(x, y) {
+  for (const r of runs()) {
+    const [t, b] = runBox(r);
+    if (y >= t && y <= b && x >= r.x && x <= r.x + r.w) return true;
+  }
+  return false;
+}
+
+// Nearest character boundary to a document point.
+function charAt(x, y) {
+  const rs = runs();
+  let best = -1, bestD = Infinity;
+  for (let i = 0; i < rs.length; i++) {
+    const r = rs[i];
+    const [t, b] = runBox(r);
+    const dy = y < t ? t - y : y > b ? y - b : 0;
+    const dx = x < r.x ? r.x - x : x > r.x + r.w ? x - (r.x + r.w) : 0;
+    const d = dy * 1000 + dx; // strongly prefer runs on the same line
+    if (d < bestD) { bestD = d; best = i; }
+  }
+  if (best < 0) return null;
+  const r = rs[best];
+  if (x <= r.x) return { r: best, o: 0 };
+  if (x >= r.x + r.w) return { r: best, o: r.text.length };
+  let lo = 0, hi = r.text.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    const m = (prefixW(r, mid) + prefixW(r, mid + 1)) / 2;
+    if (r.x + m < x) lo = mid + 1; else hi = mid;
+  }
+  return { r: best, o: lo };
+}
+
+function cmpPos(a, b) { return a.r - b.r || a.o - b.o; }
+
+function selRange() {
+  if (!sel.anchor || !sel.focus || cmpPos(sel.anchor, sel.focus) === 0) return null;
+  const rs = runs();
+  if (!rs.length) return null;
+  const clamp = (p) => { const r = Math.min(p.r, rs.length - 1); return { r, o: Math.min(p.o, rs[r].text.length) }; };
+  const a = clamp(sel.anchor), f = clamp(sel.focus);
+  return cmpPos(a, f) < 0 ? [a, f] : [f, a];
+}
+
+function selectedText() {
+  const range = selRange();
+  if (!range) return '';
+  const [s, e] = range;
+  const rs = runs();
+  let out = '', prev = null;
+  for (let i = s.r; i <= e.r; i++) {
+    const r = rs[i];
+    const piece = r.text.slice(i === s.r ? s.o : 0, i === e.r ? e.o : r.text.length);
+    if (prev) {
+      if (Math.abs(r.y - prev.y) > prev.fs * 0.5) out += '\n';
+      else if (r.x > prev.x + prev.w + 1) out += ' ';
+    }
+    out += piece;
+    prev = r;
+  }
+  return out;
+}
+
+function paintSelection(y0, y1) {
+  const range = selRange();
+  if (!range) return;
+  const [s, e] = range;
+  const rs = runs();
+  ctx.fillStyle = 'rgba(56, 132, 255, 0.35)';
+  for (let i = s.r; i <= e.r; i++) {
+    const r = rs[i];
+    const [t, b] = runBox(r);
+    if (b < y0 || t > y1) continue;
+    const a = i === s.r ? s.o : 0, z = i === e.r ? e.o : r.text.length;
+    const x0 = r.x + prefixW(r, a), x1 = r.x + prefixW(r, z);
+    ctx.fillRect(x0, t, Math.max(1, x1 - x0), b - t);
+  }
+}
+
+function clearSelection() { if (sel.anchor) { sel.anchor = sel.focus = null; draw(); } }
+
+function selectAll() {
+  const rs = runs();
+  if (!rs.length) return;
+  sel.anchor = { r: 0, o: 0 };
+  sel.focus = { r: rs.length - 1, o: rs[rs.length - 1].text.length };
+  draw();
+}
+
+function selectWord(p) {
+  const t = runs()[p.r].text;
+  const isW = (c) => /[\p{L}\p{N}_'’-]/u.test(c);
+  let a = p.o, b = p.o;
+  if (!isW(t[a] || '') && a > 0 && isW(t[a - 1])) { a--; b--; }
+  while (a > 0 && isW(t[a - 1])) a--;
+  while (b < t.length && isW(t[b])) b++;
+  if (a === b) b = Math.min(t.length, b + 1);
+  sel.anchor = { r: p.r, o: a }; sel.focus = { r: p.r, o: b };
+}
+
+function selectLine(p) {
+  const rs = runs();
+  const y = rs[p.r].y;
+  let a = p.r, b = p.r;
+  while (a > 0 && Math.abs(rs[a - 1].y - y) < 1) a--;
+  while (b < rs.length - 1 && Math.abs(rs[b + 1].y - y) < 1) b++;
+  sel.anchor = { r: a, o: 0 }; sel.focus = { r: b, o: rs[b].text.length };
+}
+
+async function copyText(t) {
+  try { await navigator.clipboard.writeText(t); }
+  catch (e) {
+    const ta = document.createElement('textarea');
+    ta.value = t; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); } catch (e2) { /* ignore */ }
+    ta.remove();
+  }
+  status('Copied ' + (t.length > 60 ? t.length + ' characters' : '“' + t + '”'));
+}
+
+// ------------------------------------------------------------------ mouse
+
+view.addEventListener('mousedown', (ev) => {
+  if (!W || ev.button !== 0 || !isPage(ev.target)) return;
+  hideMenu();
+  if (state.overlay) state.overlay.el.blur();
+  if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
   const [x, y] = docPoint(ev);
   W.hit_test(x, y);
   const hit = outJSON();
-  view.style.cursor = hit.link || hit.control ? 'pointer' : 'default';
-  if (hit.control && (hit.kind === 'text' || hit.kind === 'password' || hit.kind === 'textarea')) view.style.cursor = 'text';
-  status(hit.link || '');
+  sel.down = { cx: ev.clientX, cy: ev.clientY, hit, multi: false };
+  ev.preventDefault();
+  if (hit.control !== undefined) return;
+  const p = charAt(x, y);
+  if (!p) { clearSelection(); return; }
+  if (ev.detail === 2) { selectWord(p); sel.down.multi = true; draw(); return; }
+  if (ev.detail >= 3) { selectLine(p); sel.down.multi = true; draw(); return; }
+  if (ev.shiftKey && sel.anchor) sel.focus = p;
+  else { sel.anchor = p; sel.focus = p; }
+  sel.dragging = true;
+  draw();
 });
 
-view.addEventListener('click', (ev) => {
-  if (!W || ev.target !== canvas && ev.target !== spacer && ev.target !== view) return;
+window.addEventListener('mousemove', (ev) => {
+  if (!sel.dragging) return;
+  const vr = view.getBoundingClientRect();
+  if (ev.clientY > vr.bottom - 12) view.scrollTop += 24;
+  else if (ev.clientY < vr.top + 12) view.scrollTop -= 24;
+  const [x, y] = docPoint(ev);
+  const p = charAt(x, y);
+  if (p) { sel.focus = p; draw(); }
+});
+
+window.addEventListener('mouseup', (ev) => {
+  if (ev.button !== 0 || !sel.down) return;
+  const d = sel.down;
+  sel.down = null;
+  sel.dragging = false;
+  const moved = Math.hypot(ev.clientX - d.cx, ev.clientY - d.cy) > 4;
+  if (moved || d.multi) return; // that was a selection gesture
+  if (!ev.shiftKey && d.hit.control === undefined) clearSelection();
+  if (d.hit.link) { openLink(d.hit.link, ev.ctrlKey || ev.metaKey); return; }
+  if (d.hit.control !== undefined) handleControl(d.hit);
+});
+
+// Middle-click opens links in a new tab.
+view.addEventListener('auxclick', (ev) => {
+  if (ev.button !== 1 || !W) return;
   const [x, y] = docPoint(ev);
   W.hit_test(x, y);
   const hit = outJSON();
-  if (hit.link) {
-    ev.preventDefault();
-    if (/^javascript:/i.test(hit.link)) { status('JavaScript is not supported'); return; }
-    if (ev.ctrlKey || ev.metaKey) { window.open(location.pathname + '#' + encodeURIComponent(hit.link)); return; }
-    state.history[state.index] && (state.history[state.index].scroll = view.scrollTop);
-    navigate(hit.link);
-    return;
+  if (hit.link) { ev.preventDefault(); openLink(hit.link, true); }
+});
+
+function scheduleHoverRestyle() {
+  if (state.hoverQueued) return;
+  state.hoverQueued = true;
+  requestAnimationFrame(() => { state.hoverQueued = false; relayout(); });
+}
+
+view.addEventListener('mousemove', (ev) => {
+  if (!W || sel.dragging) return;
+  const [x, y] = docPoint(ev);
+  W.hit_test(x, y);
+  const hit = outJSON();
+  let cursor = 'default';
+  if (hit.control !== undefined) cursor = ['text', 'password', 'textarea'].includes(hit.kind) ? 'text' : 'pointer';
+  else if (hit.link) cursor = 'pointer';
+  else if (overText(x, y)) cursor = 'text';
+  view.style.cursor = cursor;
+  status(hit.link || '');
+  // :hover — only restyle when some rule depends on it and layout is cheap.
+  if (W.hover(x, y) && state.lastLayoutMs < 80) scheduleHoverRestyle();
+});
+
+view.addEventListener('mouseleave', () => {
+  if (!W) return;
+  if (W.hover(-1e9, -1e9) && state.lastLayoutMs < 80) scheduleHoverRestyle();
+  status('');
+});
+
+function openLink(url, newTab) {
+  if (/^javascript:/i.test(url)) { status('JavaScript is not supported'); return; }
+  if (newTab) { window.open(location.pathname + location.search + hashFor(url), '_blank'); return; }
+  navigate(url);
+}
+
+// ------------------------------------------------------------------ context menu
+
+const menu = document.createElement('div');
+menu.id = 'ctx';
+document.body.appendChild(menu);
+
+function showMenu(items, cx, cy) {
+  menu.innerHTML = '';
+  for (const it of items) {
+    if (it === '-') { const s = document.createElement('div'); s.className = 'sep'; menu.appendChild(s); continue; }
+    const [label, fn, disabled] = it;
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.disabled = !!disabled;
+    b.addEventListener('click', () => { hideMenu(); fn(); });
+    menu.appendChild(b);
   }
-  if (hit.control !== undefined) handleControl(hit);
+  menu.style.display = 'block';
+  const r = menu.getBoundingClientRect();
+  menu.style.left = Math.max(2, Math.min(cx, innerWidth - r.width - 4)) + 'px';
+  menu.style.top = Math.max(2, Math.min(cy, innerHeight - r.height - 4)) + 'px';
+}
+
+function hideMenu() { menu.style.display = 'none'; }
+
+document.addEventListener('mousedown', (e) => { if (!menu.contains(e.target)) hideMenu(); });
+window.addEventListener('blur', hideMenu);
+
+view.addEventListener('contextmenu', (ev) => {
+  if (!W || !isPage(ev.target)) return;
+  ev.preventDefault();
+  const [x, y] = docPoint(ev);
+  W.hit_test(x, y);
+  const hit = outJSON();
+  const items = [];
+  if (hit.link) {
+    items.push(['Open link', () => openLink(hit.link, false)], ['Open link in new tab', () => openLink(hit.link, true)], ['Copy link address', () => copyText(hit.link)], '-');
+  }
+  const text = selectedText();
+  if (text) items.push(['Copy', () => copyText(text)], '-');
+  items.push(
+    ['Back', () => go(-1), $('back').disabled],
+    ['Forward', () => go(1), $('fwd').disabled],
+    ['Reload', () => $('reload').click()],
+    '-',
+    ['Select all', selectAll],
+    ['View page source', () => navigate('view-source:' + state.url)],
+    ['Save page as…', savePage],
+  );
+  showMenu(items, ev.clientX, ev.clientY);
+});
+
+function savePage() {
+  W.page_source();
+  const bytes = outBytes();
+  const name = (state.url.replace(/[?#].*$/, '').split('/').filter(Boolean).pop() || 'page').replace(/[^\w.-]+/g, '_');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([bytes], { type: 'text/html' }));
+  a.download = /\.\w+$/.test(name) && !/^(about|view-source):/.test(name) ? name : name + '.html';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+window.addEventListener('keydown', (e) => {
+  const mod = e.ctrlKey || e.metaKey;
+  if (!mod || e.key.toLowerCase() !== 'c') return;
+  if (e.target === addr || (state.overlay && e.target === state.overlay.el)) return;
+  const t = selectedText();
+  if (t) { e.preventDefault(); copyText(t); }
 });
 
 function handleControl(hit) {
@@ -551,7 +888,7 @@ function closeOverlay() {
   if (state.overlay) { state.overlay.el.remove(); state.overlay = null; }
 }
 
-view.addEventListener('scroll', draw);
+view.addEventListener('scroll', () => { hideMenu(); draw(); });
 window.addEventListener('resize', () => { scheduleRelayout(); });
 $('back').onclick = () => go(-1);
 $('fwd').onclick = () => go(1);
@@ -559,9 +896,15 @@ $('reload').onclick = () => navigate(state.url, { push: false, scroll: view.scro
 $('home').onclick = () => navigate('about:home');
 $('nav').addEventListener('submit', (e) => { e.preventDefault(); navigate(addr.value); });
 window.addEventListener('keydown', (e) => {
-  if (e.target === addr || (state.overlay && e.target === state.overlay.el)) return;
+  const inField = e.target === addr || (state.overlay && e.target === state.overlay.el);
+  if (e.key === 'Escape') hideMenu();
+  if (inField) return;
+  const mod = e.ctrlKey || e.metaKey;
   if (e.altKey && e.key === 'ArrowLeft') go(-1);
   if (e.altKey && e.key === 'ArrowRight') go(1);
+  if (mod && e.key.toLowerCase() === 'a') { e.preventDefault(); selectAll(); }
+  if (mod && e.key.toLowerCase() === 'l') { e.preventDefault(); addr.focus(); addr.select(); }
+  if (e.key === 'F5' || (mod && e.key.toLowerCase() === 'r')) { e.preventDefault(); $('reload').click(); }
 });
 
 // ------------------------------------------------------------------ boot
@@ -577,16 +920,25 @@ async function boot() {
   }
   const { instance } = await WebAssembly.instantiate(bytes, imports);
   W = instance.exports;
+  // Follow the system light/dark preference (prefers-color-scheme), live.
+  const darkMQ = window.matchMedia('(prefers-color-scheme: dark)');
+  W.set_dark(darkMQ.matches ? 1 : 0);
+  darkMQ.addEventListener('change', () => { W.set_dark(darkMQ.matches ? 1 : 0); relayout(); });
   try {
     const r = await fetch('/__relay/info', { headers: { 'X-Relay': '1' } });
-    state.relay = r.ok && (await r.json()).relay === true;
+    const info = r.ok ? await r.json() : {};
+    state.relay = info.relay === true;
+    state.relayTls = info.tls === true;
   } catch (e) { state.relay = false; }
-  modeEl.textContent = state.relay ? 'HTTP: engine → relay (raw TCP)' : 'HTTP: fetch() fallback (CORS-limited)';
+  modeEl.textContent = state.relay ? (state.relayTls ? 'HTTP(S): engine → relay' : 'HTTP: engine → relay (raw TCP)') : 'HTTP: fetch() fallback (CORS-limited)';
   modeEl.title = state.relay
-    ? 'http:// requests are serialised and parsed by the Rust engine (RFC 9112); the local relay only pipes bytes over TCP.'
+    ? 'Requests are serialised and parsed by the Rust engine (RFC 9112) with its own cookie jar (RFC 6265); the local relay only pipes bytes over TCP' + (state.relayTls ? ' or TLS.' : '.')
     : 'No relay detected. http(s) pages load through the host browser\'s fetch(), which only works for servers that send CORS headers. Run the relay to browse any http:// site.';
-  const start = location.hash.length > 1 ? decodeURIComponent(location.hash.slice(1)) : 'about:home';
-  navigate(start);
+  const restored = (() => { try { return history.state && history.state.rwb ? history.state : null; } catch (e) { return null; } })();
+  const start = restored ? restored.url : (location.hash.length > 1 ? decodeURIComponent(location.hash.slice(1)) : 'about:home');
+  if (restored) { state.hist.idx = state.hist.max = restored.idx; }
+  state.hist.list[state.hist.idx] = { url: start, scroll: 0 };
+  navigate(start, { push: false, scroll: restored ? restored.scroll : 0 });
 }
 
 boot().catch((e) => { status('Failed to start: ' + e); console.error(e); });

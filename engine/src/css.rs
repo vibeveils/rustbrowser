@@ -673,6 +673,7 @@ pub enum Pseudo {
     Not(Box<Vec<Selector>>),
     Is(Box<Vec<Selector>>),
     Has, // never matches (unsupported relational)
+    Hover,
     Never,
 }
 
@@ -822,7 +823,8 @@ fn parse_complex(toks: &[CV]) -> Option<Selector> {
                                     "checked" => Pseudo::Checked,
                                     "disabled" => Pseudo::Disabled,
                                     "enabled" => Pseudo::Enabled,
-                                    "visited" | "hover" | "active" | "focus" | "focus-within" | "focus-visible" | "target" | "indeterminate"
+                                    "hover" => Pseudo::Hover,
+                                    "visited" | "active" | "focus" | "focus-within" | "focus-visible" | "target" | "indeterminate"
                                     | "placeholder-shown" | "default" | "required" | "optional" | "valid" | "invalid" | "read-only"
                                     | "read-write" | "defined" | "scope" | "autofill" | "fullscreen" | "modal" | "popover-open" | "open" | "closed" => Pseudo::Never,
                                     _ => return None,

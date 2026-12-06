@@ -239,6 +239,7 @@ fn tls_config() -> std::sync::Arc<rustls::ClientConfig> {
                 }
             }
         }
+        #[allow(deprecated)]
         let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
         let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -312,7 +313,7 @@ fn relay(host: &str, port: u16, tls: bool, request: &[u8]) -> Result<Vec<u8>, St
     out
 }
 
-fn handle(mut s: TcpStream, root: PathBuf, port: u16) {
+fn handle(mut s: TcpStream, root: Option<PathBuf>, port: u16) {
     s.set_read_timeout(Some(Duration::from_secs(30))).ok();
     let req = match read_request(&mut s) {
         Ok(Some(r)) => r,
@@ -360,38 +361,107 @@ fn handle(mut s: TcpStream, root: PathBuf, port: u16) {
     if rel.split(['/', '\\']).any(|seg| seg == ".." || seg.starts_with('.')) {
         return respond(&mut s, "404 Not Found", "text/plain", b"not found");
     }
-    let file = root.join(&rel);
-    match std::fs::read(&file) {
-        Ok(bytes) => respond(&mut s, "200 OK", content_type(&file), &bytes),
-        Err(_) => respond(&mut s, "404 Not Found", "text/plain", b"not found"),
+    if let Some(root) = root {
+        let file = root.join(&rel);
+        return match std::fs::read(&file) {
+            Ok(bytes) => respond(&mut s, "200 OK", content_type(&file), &bytes),
+            Err(_) => respond(&mut s, "404 Not Found", "text/plain", b"not found"),
+        };
+    }
+    match embedded(&rel) {
+        Some(bytes) => respond(&mut s, "200 OK", content_type(Path::new(&rel)), bytes),
+        None => respond(&mut s, "404 Not Found", "text/plain", b"not found"),
+    }
+}
+
+static INDEX_HTML: &[u8] = include_bytes!("../../web/index.html");
+static BROWSER_JS: &[u8] = include_bytes!("../../web/browser.js");
+#[cfg(embedded_wasm)]
+static ENGINE_WASM: Option<&[u8]> = Some(include_bytes!("../../web/engine.wasm"));
+#[cfg(not(embedded_wasm))]
+static ENGINE_WASM: Option<&[u8]> = None;
+
+fn embedded(rel: &str) -> Option<&'static [u8]> {
+    match rel {
+        "index.html" => Some(INDEX_HTML),
+        "browser.js" => Some(BROWSER_JS),
+        "engine.wasm" => ENGINE_WASM,
+        _ => None,
+    }
+}
+
+/// Print an error and, on Windows, keep the console window open so the
+/// message can be read when the program was started by double-clicking.
+fn fatal(msg: &str) -> ! {
+    eprintln!("error: {}", msg);
+    if cfg!(windows) {
+        eprintln!("\nPress Enter to close this window.");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
+    std::process::exit(1);
+}
+
+fn open_browser(url: &str) {
+    let r = if cfg!(windows) {
+        std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn()
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(url).spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(url).spawn()
+    };
+    if r.is_err() {
+        println!("(could not open a browser automatically)");
     }
 }
 
 fn main() {
     let mut port: u16 = 8080;
-    let mut root = PathBuf::from("web");
+    let mut root: Option<PathBuf> = None;
+    let mut open = true;
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--port" => {
-                port = args.get(i + 1).and_then(|p| p.parse().ok()).unwrap_or(port);
+                port = args.get(i + 1).and_then(|p| p.parse().ok()).unwrap_or_else(|| fatal("--port needs a number"));
                 i += 1;
             }
             "--root" => {
-                root = PathBuf::from(args.get(i + 1).cloned().unwrap_or_default());
+                root = Some(PathBuf::from(args.get(i + 1).cloned().unwrap_or_else(|| fatal("--root needs a directory"))));
                 i += 1;
             }
-            _ => {}
+            "--no-open" => open = false,
+            "-h" | "--help" => {
+                println!("usage: relay [--port 8080] [--root DIR] [--no-open]\n\nServes the browser (built in, or from DIR) on http://localhost:PORT/ and relays its HTTP traffic.");
+                return;
+            }
+            other => fatal(&format!("unknown argument '{}' (try --help)", other)),
         }
         i += 1;
     }
-    if !root.join("index.html").exists() {
-        eprintln!("cannot find {}/index.html (use --root)", root.display());
-        std::process::exit(1);
+    if let Some(r) = &root {
+        if !r.join("index.html").exists() {
+            fatal(&format!("cannot find {}", r.join("index.html").display()));
+        }
+    } else if ENGINE_WASM.is_none() {
+        // Built without an embedded engine: fall back to a web/ folder on disk.
+        let candidates = [PathBuf::from("web"), std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("web"))).unwrap_or_default()];
+        root = candidates.into_iter().find(|c| c.join("engine.wasm").exists());
+        if root.is_none() {
+            fatal("this relay was built without the engine and no web/ folder with engine.wasm was found; run build.sh or pass --root");
+        }
     }
-    let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind");
-    println!("RustWasm browser: open http://localhost:{}/", port);
+    let listener = match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(l) => l,
+        Err(e) => fatal(&format!("cannot listen on 127.0.0.1:{} ({}). Is another copy already running? Try --port {}", port, e, port + 1)),
+    };
+    let url = format!("http://localhost:{}/", port);
+    println!("RustWasm browser running at {}", url);
+    println!("Serving {}. Close this window or press Ctrl+C to stop.", root.as_ref().map(|r| r.display().to_string()).unwrap_or_else(|| "built-in files".into()));
+    if open {
+        open_browser(&url);
+    }
     for stream in listener.incoming().flatten() {
         let root = root.clone();
         std::thread::spawn(move || handle(stream, root, port));

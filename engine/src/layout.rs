@@ -25,7 +25,9 @@ pub enum Cmd {
     ClipPush { x: f32, y: f32, w: f32, h: f32 },
     ClipPop,
     /// Hit-test regions (not painted)
-    Link { x: f32, y: f32, w: f32, h: f32, href: u32 },
+    Link { x: f32, y: f32, w: f32, h: f32, href: u32, node: NodeId },
+    /// Element box area used for :hover hit-testing
+    Area { x: f32, y: f32, w: f32, h: f32, node: NodeId },
     Control { x: f32, y: f32, w: f32, h: f32, node: NodeId },
     Anchor { x: f32, y: f32, node: NodeId },
     Nop,
@@ -40,6 +42,7 @@ impl Cmd {
             | Cmd::Image { x, y, .. }
             | Cmd::ClipPush { x, y, .. }
             | Cmd::Link { x, y, .. }
+            | Cmd::Area { x, y, .. }
             | Cmd::Control { x, y, .. }
             | Cmd::Anchor { x, y, .. } => {
                 *x += dx;
@@ -1032,6 +1035,10 @@ impl<'a> Layout<'a> {
         let cy = y + pt;
         let cw = fmax(0.0, w - pl - pr);
         self.anchor(b, x, y);
+        let area_idx = self.bx(b).node.map(|n| {
+            self.dl.push(Cmd::Area { x, y, w, h: 0.0, node: n });
+            self.dl.len() - 1
+        });
         // placeholder for background and border
         let bg_slot = self.dl.len();
         self.dl.push(Cmd::Nop);
@@ -1109,7 +1116,14 @@ impl<'a> Layout<'a> {
         }
         if let Some(href) = self.href_of(b) {
             let id = self.link_id(&href);
-            self.dl.push(Cmd::Link { x, y, w, h, href: id });
+            let node = self.bx(b).node.unwrap_or(0);
+            self.dl.push(Cmd::Link { x, y, w, h, href: id, node });
+        }
+        if let Some(ai) = area_idx {
+            if let Cmd::Area { h: ah, w: aw, .. } = &mut self.dl[ai] {
+                *ah = h;
+                *aw = w;
+            }
         }
         if let Some(n) = self.bx(b).node {
             if self.dom.is(n, "button") {
@@ -1829,7 +1843,9 @@ impl<'a> Layout<'a> {
             }
             if let Some(href) = self.href_of(b) {
                 let id = self.link_id(&href);
-                frag_cmds.push(Cmd::Link { x: x0, y: ly, w: x1 - x0, h: lh, href: id });
+                frag_cmds.push(Cmd::Link { x: x0, y: ly, w: x1 - x0, h: lh, href: id, node: self.bx(b).node.unwrap_or(0) });
+            } else if let Some(n) = self.bx(b).node {
+                frag_cmds.push(Cmd::Area { x: x0, y: ly, w: x1 - x0, h: lh, node: n });
             }
         }
         // text: merge adjacent runs sharing a style
@@ -2206,6 +2222,12 @@ impl<'a> Layout<'a> {
                 table_h = sh;
             }
         }
+        let mut cell_areas: Vec<Cmd> = Vec::new();
+        for (ri, &r) in rows.iter().enumerate() {
+            if let Some(n) = self.bx(r).node {
+                cell_areas.push(Cmd::Area { x: x + pl, y: row_y[ri], w: fmax(0.0, w - pl - pr), h: row_h[ri], node: n });
+            }
+        }
         // place cells: vertical alignment + backgrounds
         // baseline alignment per row
         let mut row_baseline = vec![0.0f32; nrows];
@@ -2236,6 +2258,9 @@ impl<'a> Layout<'a> {
             self.translate_range(o.start, o.end, 0.0, dy_rows[o.row] + valign_dy);
             // cell background + border into its slot
             let cy0 = row_y[o.row];
+            if let Some(n) = self.bx(o.c).node {
+                cell_areas.push(Cmd::Area { x: o.x, y: cy0, w: o.w, h: cell_h, node: n });
+            }
             let before = self.dl.len();
             self.paint_bg_border(o.c, o.x, cy0, o.w, cell_h);
             let mut cmds: Vec<Cmd> = self.dl.drain(before..).collect();
@@ -2269,6 +2294,8 @@ impl<'a> Layout<'a> {
             self.dl[bg_slot + k] = c;
         }
         let first_bl = outs.iter().filter(|o| o.row == 0).filter_map(|o| o.bl.map(|b| b + dy_rows[0])).next();
+        // hover areas go before the table's content so inner elements win hit tests
+        self.dl.splice(bg_slot..bg_slot, cell_areas);
         BlockRes { h: table_y - y + table_h, first_bl, last_bl: first_bl, escaped_mb: MarginPair::default() }
     }
 

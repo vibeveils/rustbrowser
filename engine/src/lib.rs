@@ -92,10 +92,19 @@ pub struct Page {
     pub checked: BTreeMap<NodeId, bool>,
     pub out: Option<LayoutOutput>,
     styles_dirty: bool,
+    /// Raw bytes of the document as received (for "Save page" / view-source).
+    pub source: Vec<u8>,
+    /// <meta name=color-scheme> mentions `dark`.
+    meta_dark: bool,
+    pub hover: Option<NodeId>,
+    last_layout: (f32, f32),
 }
 
 pub struct Engine {
     pub page: Option<Page>,
+    pub jar: cookies::Jar,
+    pub dark: bool,
+    has_hover: bool,
     pub measurer: Measurer,
     body: Vec<u8>,
     content_type: String,
@@ -105,7 +114,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn new() -> Engine {
-        Engine { page: None, measurer: Measurer::new(), body: Vec::new(), content_type: String::new(), out: Vec::new() }
+        Engine { page: None, jar: cookies::Jar::default(), dark: false, has_hover: false, measurer: Measurer::new(), body: Vec::new(), content_type: String::new(), out: Vec::new() }
     }
 
     pub fn set_body(&mut self, body: Vec<u8>, ct: &str) {
@@ -154,7 +163,18 @@ impl Engine {
             checked: BTreeMap::new(),
             out: None,
             styles_dirty: true,
+            source: self.body.clone(),
+            meta_dark: false,
+            hover: None,
+            last_layout: (0.0, 0.0),
         };
+        for n in page.dom.descendants(Dom::ROOT) {
+            if let Some(e) = page.dom.elem(n) {
+                if e.name == "meta" && e.attr("name").map(|v| v.eq_ignore_ascii_case("color-scheme")).unwrap_or(false) {
+                    page.meta_dark = e.attr("content").map(|c| c.to_ascii_lowercase().contains("dark")).unwrap_or(false);
+                }
+            }
+        }
         // <base href>
         if let Some(b) = page.dom.find_first("base") {
             if let Some(h) = page.dom.elem(b).and_then(|e| e.attr("href")) {
@@ -289,18 +309,42 @@ impl Engine {
             Some(p) => p,
             None => return 0.0,
         };
-        let mut resolver = Resolver::new();
-        resolver.sheets.add(Origin::UserAgent, css::parse_stylesheet(style::UA_CSS));
-        let mut order = Vec::new();
-        for &s in &page.top_slots {
-            flatten_slots(&page.slots, s, &mut order);
+        page.last_layout = (vw, vh);
+        let make = |page: &Page, dark_ua: bool| -> Resolver {
+            let mut resolver = Resolver::new();
+            resolver.sheets.add(Origin::UserAgent, css::parse_stylesheet(style::UA_CSS));
+            if dark_ua {
+                resolver.sheets.add(Origin::UserAgent, css::parse_stylesheet(style::UA_DARK_CSS));
+            }
+            let mut order = Vec::new();
+            for &s in &page.top_slots {
+                flatten_slots(&page.slots, s, &mut order);
+            }
+            for s in order {
+                if let Some(sheet) = &page.slots[s].sheet {
+                    resolver.sheets.add(Origin::Author, rebase_sheet(sheet, &page.slots[s]));
+                }
+            }
+            resolver
+        };
+        // :hover applies to the hovered element and all its ancestors
+        let mut chain = Vec::new();
+        let mut cur = page.hover;
+        while let Some(n) = cur {
+            chain.push(n);
+            cur = page.dom.nodes.get(n).and_then(|x| x.parent);
         }
-        for s in order {
-            if let Some(sheet) = &page.slots[s].sheet {
-                resolver.sheets.add(Origin::Author, rebase_sheet(sheet, &page.slots[s]));
+        let mut resolver = make(page, false);
+        let mut styles = resolver.compute_all(&page.dom, vw, vh, self.dark, &chain);
+        if self.dark {
+            // The page opts in to dark UA colours via color-scheme (CSS Color Adjust 1).
+            let root_dark = page.dom.document_element().and_then(|r| styles[r].as_ref()).map(|s| s.normal.color_scheme_dark).unwrap_or(false);
+            if root_dark || page.meta_dark {
+                resolver = make(page, true);
+                styles = resolver.compute_all(&page.dom, vw, vh, self.dark, &chain);
             }
         }
-        let styles = resolver.compute_all(&page.dom, vw, vh);
+        self.has_hover = resolver.sheets.has_hover();
         page.styles_dirty = false;
         let tree = boxtree::build(&page.dom, &styles, &page.base, boxtree::FormState { values: &page.values, checked: &page.checked });
         let l = layout::Layout::new(&page.dom, tree, &mut self.measurer, &page.images, &page.base, vw, vh);
@@ -308,6 +352,47 @@ impl Engine {
         let h = out.height;
         page.out = Some(out);
         h
+    }
+
+    /// Update the hovered element; returns true if the page needs re-layout
+    /// because some rule depends on :hover.
+    pub fn hover_at(&mut self, x: f32, y: f32) -> bool {
+        let page = match self.page.as_mut() {
+            Some(p) => p,
+            None => return false,
+        };
+        let mut node = None;
+        if let Some(out) = page.out.as_ref() {
+            for c in out.dl.iter().rev() {
+                match c {
+                    Cmd::Area { x: cx, y: cy, w, h, node: n } | Cmd::Link { x: cx, y: cy, w, h, node: n, .. } | Cmd::Control { x: cx, y: cy, w, h, node: n } => {
+                        if x >= *cx && x < cx + w && y >= *cy && y < cy + h {
+                            node = Some(*n);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let changed = node != page.hover;
+        page.hover = node;
+        changed && self.has_hover
+    }
+
+    /// All text runs in paint order: [x, baseline y, width, font, text, letter-spacing]
+    pub fn text_runs_json(&self) -> String {
+        let out = match self.page.as_ref().and_then(|p| p.out.as_ref()) {
+            Some(o) => o,
+            None => return "[]".into(),
+        };
+        let mut v = Vec::new();
+        for c in &out.dl {
+            if let Cmd::Text { x, y, w, font, text, ls, .. } = c {
+                v.push(format!("[{},{},{},{},{},{}]", num(*x), num(*y), num(*w), json_str(font), json_str(text), num(*ls)));
+            }
+        }
+        format!("[{}]", v.join(","))
     }
 
     pub fn display_list_json(&self, y0: f32, y1: f32) -> String {
@@ -385,7 +470,7 @@ impl Engine {
                 Cmd::Control { x: cx, y: cy, w, h, node } if inside(*cx, *cy, *w, *h) => {
                     return self.control_info(*node, *cx, *cy, *w, *h);
                 }
-                Cmd::Link { x: cx, y: cy, w, h, href } if inside(*cx, *cy, *w, *h) => {
+                Cmd::Link { x: cx, y: cy, w, h, href, .. } if inside(*cx, *cy, *w, *h) => {
                     return format!("{{\"link\":{}}}", json_str(&out.links[*href as usize]));
                 }
                 _ => {}
@@ -831,10 +916,11 @@ mod abi {
     }
 
     #[no_mangle]
-    pub unsafe extern "C" fn http_build(mp: *const u8, mn: usize, up: *const u8, un: usize, bp: *const u8, bn: usize, cp: *const u8, cn: usize) -> i32 {
+    pub unsafe extern "C" fn http_build(mp: *const u8, mn: usize, up: *const u8, un: usize, bp: *const u8, bn: usize, cp: *const u8, cn: usize, now: f64) -> i32 {
         match Url::parse(s(up, un)) {
             Ok(u) => {
-                out(http::build_request(s(mp, mn), &u, b(bp, bn), s(cp, cn)));
+                let cookie = eng().jar.header_for(&u, now);
+                out(http::build_request(s(mp, mn), &u, b(bp, bn), s(cp, cn), cookie.as_deref()));
                 0
             }
             Err(e) => {
@@ -846,9 +932,16 @@ mod abi {
 
     /// Parse a raw HTTP/1.1 response. Body is kept for load_document().
     #[no_mangle]
-    pub unsafe extern "C" fn http_parse(p: *const u8, n: usize, mp: *const u8, mn: usize) -> i32 {
+    pub unsafe extern "C" fn http_parse(p: *const u8, n: usize, mp: *const u8, mn: usize, up: *const u8, un: usize, now: f64) -> i32 {
         match http::parse_response(b(p, n), s(mp, mn)) {
             Ok(r) => {
+                if let Ok(u) = Url::parse(s(up, un)) {
+                    for (k, v) in &r.headers {
+                        if k.eq_ignore_ascii_case("set-cookie") {
+                            eng().jar.set(v, &u, now);
+                        }
+                    }
+                }
                 let hdrs: Vec<String> = r.headers.iter().map(|(k, v)| format!("[{},{}]", json_str(k), json_str(v))).collect();
                 let ct = r.header("content-type").unwrap_or("").to_string();
                 let loc = r.header("location").unwrap_or("").to_string();
@@ -930,6 +1023,29 @@ mod abi {
     }
 
     #[no_mangle]
+    pub extern "C" fn set_dark(d: i32) {
+        eng().dark = d != 0;
+    }
+
+    #[no_mangle]
+    pub extern "C" fn hover(x: f32, y: f32) -> i32 {
+        eng().hover_at(x, y) as i32
+    }
+
+    #[no_mangle]
+    pub extern "C" fn text_runs() {
+        let r = eng().text_runs_json();
+        out_s(r);
+    }
+
+    #[no_mangle]
+    pub extern "C" fn page_source() {
+        let e = eng();
+        let v = e.page.as_ref().map(|p| p.source.clone()).unwrap_or_default();
+        e.out = v;
+    }
+
+    #[no_mangle]
     pub extern "C" fn layout(w: f32, h: f32) -> f32 {
         eng().layout(w, h)
     }
@@ -997,5 +1113,24 @@ mod tests {
         let input = e.page.as_ref().unwrap().dom.descendants(0).into_iter().find(|&n| e.page.as_ref().unwrap().dom.elem(n).map(|el| el.attr("type") == Some("submit")).unwrap_or(false)).unwrap();
         let s = e.submit(input);
         assert!(s.contains("http://example.com/s?q=hi"), "{}", s);
+    }
+
+    #[test]
+    fn hover_and_dark() {
+        let mut e = Engine::new();
+        e.set_body(b"<meta name=color-scheme content='light dark'><style>a{color:blue} a:hover{color:red} @media (prefers-color-scheme: dark){p{color:#abcdef}}</style><p>t</p><a href=x>link</a>".to_vec(), "text/html");
+        e.load_document("http://h/");
+        e.layout(400.0, 300.0);
+        assert!(e.display_list_json(0.0, 1e9).contains("#0000ff"));
+        let out = e.page.as_ref().unwrap().out.as_ref().unwrap();
+        let (lx, ly) = out.dl.iter().find_map(|c| if let Cmd::Link { x, y, .. } = c { Some((*x + 1.0, *y + 1.0)) } else { None }).unwrap();
+        assert!(e.hover_at(lx, ly));
+        e.layout(400.0, 300.0);
+        assert!(e.display_list_json(0.0, 1e9).contains("#ff0000"));
+        e.dark = true;
+        e.layout(400.0, 300.0);
+        let dl = e.display_list_json(0.0, 1e9);
+        assert!(dl.contains("#abcdef"));
+        assert_eq!(e.page.as_ref().unwrap().out.as_ref().unwrap().canvas_bg, Color::rgb(0x12, 0x12, 0x12));
     }
 }
