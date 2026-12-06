@@ -34,7 +34,14 @@ jobs:
       - name: Build wasm engine, relay and single-file page
         run: |
           chmod +x ./build.sh
-          ./build.sh
+          bash ./build.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: JavaScript runtime tests (runtime.js against the wasm engine)
+        run: |
+          sh tests/js/fetch-libs.sh
+          node tests/js/harness.js
       - name: Bundle the web folder
         run: |
           mkdir -p out
@@ -64,8 +71,49 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+      - name: Build the wasm engine (embedded into the relay)
+        shell: bash
+        run: |
+          cargo build -p engine --release --target wasm32-unknown-unknown
+          cp target/wasm32-unknown-unknown/release/engine.wasm web/engine.wasm
       - run: cargo build -p relay --release
+      - name: Rename binary
+        shell: bash
+        run: cp target/release/${{ matrix.bin }} ${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.name }}
+
+  native:
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            bin: rwb
+            name: rwb-linux-x86_64
+          - os: macos-latest
+            bin: rwb
+            name: rwb-macos-arm64
+          - os: windows-latest
+            bin: rwb.exe
+            name: rwb-windows-x86_64.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p rwb --release
+      - name: Smoke test (headless render of the start page and a scripted page)
+        shell: bash
+        run: |
+          ./target/release/${{ matrix.bin }} --screenshot start.png --size 1000x700 about:home && test -s start.png
+          ./target/release/${{ matrix.bin }} --screenshot js.png --size 800x400 --settle 500 "data:text/html,<p id=p>x</p><script>document.getElementById('p').textContent='scripts run'</script>" && test -s js.png
+          ./target/release/${{ matrix.bin }} --screenshot devtools.png --size 1000x700 --devtools "console,eval:document.title" "data:text/html,<title>t</title><p>x</p>" && test -s devtools.png
       - name: Rename binary
         shell: bash
         run: cp target/release/${{ matrix.bin }} ${{ matrix.name }}
@@ -76,7 +124,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [web, relay]
+    needs: [web, relay, native]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -93,3 +141,4 @@ jobs:
             artifacts/rwb-web.zip
             artifacts/rwb-web/browser.html
             artifacts/relay-*/relay-*
+            artifacts/rwb-*/rwb-*
