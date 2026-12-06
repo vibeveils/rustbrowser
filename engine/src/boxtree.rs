@@ -32,6 +32,8 @@ pub enum Kind {
     Caption,
     Flex,
     InlineFlex,
+    Grid,
+    InlineGrid,
 }
 
 #[derive(Debug, Clone)]
@@ -41,11 +43,15 @@ pub struct LBox {
     pub node: Option<NodeId>,
     pub children: Vec<usize>,
     pub ordinal: Option<i64>,
+    /// Flex and grid items establish independent formatting contexts.
+    pub fc_root: bool,
 }
 
 pub struct BoxTree {
     pub boxes: Vec<LBox>,
     pub root: Option<usize>,
+    /// data: URLs generated for inline <svg> elements
+    pub svg_urls: Vec<String>,
 }
 
 pub struct FormState<'a> {
@@ -55,7 +61,7 @@ pub struct FormState<'a> {
 
 pub fn is_inline_level(b: &LBox) -> bool {
     match b.kind {
-        Kind::Inline | Kind::InlineBlock | Kind::InlineFlex | Kind::Text(_) | Kind::Break => true,
+        Kind::Inline | Kind::InlineBlock | Kind::InlineFlex | Kind::InlineGrid | Kind::Text(_) | Kind::Break => true,
         Kind::Replaced(_) => b.style.display.is_inline_level(),
         _ => false,
     }
@@ -102,11 +108,12 @@ struct Builder<'a> {
     base: &'a crate::url::Url,
     forms: FormState<'a>,
     quote_depth: i32,
+    svg_urls: Vec<String>,
 }
 
 impl<'a> Builder<'a> {
     fn new_box(&mut self, kind: Kind, style: Rc<Style>, node: Option<NodeId>) -> usize {
-        self.boxes.push(LBox { kind, style, node, children: Vec::new(), ordinal: None });
+        self.boxes.push(LBox { kind, style, node, children: Vec::new(), ordinal: None, fc_root: false });
         self.boxes.len() - 1
     }
 
@@ -140,6 +147,8 @@ impl<'a> Builder<'a> {
             Display::InlineBlock => Kind::InlineBlock,
             Display::Flex => Kind::Flex,
             Display::InlineFlex => Kind::InlineFlex,
+            Display::Grid => Kind::Grid,
+            Display::InlineGrid => Kind::InlineGrid,
             _ => Kind::Inline,
         };
         let b = self.new_box(kind, rs.clone(), None);
@@ -218,7 +227,13 @@ impl<'a> Builder<'a> {
                     self.children(n, parent, &st);
                     return None;
                 }
-                let repl = self.replaced(n, tag);
+                let repl = if tag == "svg" {
+                    let url = svg_data_url(self.dom, n, &st.color.css());
+                    self.svg_urls.push(url.clone());
+                    Some(Repl::Image { url, alt: String::new() })
+                } else {
+                    self.replaced(n, tag)
+                };
                 let kind = if let Some(r) = repl {
                     Kind::Replaced(r)
                 } else if tag == "br" {
@@ -236,6 +251,8 @@ impl<'a> Builder<'a> {
                         Display::TableColumn | Display::TableColumnGroup => return None,
                         Display::Flex => Kind::Flex,
                         Display::InlineFlex => Kind::InlineFlex,
+                        Display::Grid => Kind::Grid,
+                        Display::InlineGrid => Kind::InlineGrid,
                         Display::None | Display::Contents => return None,
                     }
                 };
@@ -332,7 +349,7 @@ impl<'a> Builder<'a> {
             }
             "iframe" => Repl::Placeholder("iframe"),
             "video" | "audio" => Repl::Placeholder("media"),
-            "canvas" | "svg" | "object" | "embed" | "math" => Repl::Placeholder(""),
+            "canvas" | "object" | "embed" | "math" => Repl::Placeholder(""),
             _ => return None,
         })
     }
@@ -354,10 +371,10 @@ pub fn collapse_ws(s: &str) -> String {
 }
 
 pub fn build(dom: &Dom, styles: &[Option<ComputedSet>], base: &crate::url::Url, forms: FormState) -> BoxTree {
-    let mut b = Builder { dom, styles, boxes: Vec::new(), base, forms, quote_depth: 0 };
+    let mut b = Builder { dom, styles, boxes: Vec::new(), base, forms, quote_depth: 0, svg_urls: Vec::new() };
     let root_el = match dom.document_element() {
         Some(r) => r,
-        None => return BoxTree { boxes: Vec::new(), root: None },
+        None => return BoxTree { boxes: Vec::new(), root: None, svg_urls: Vec::new() },
     };
     // A synthetic root container so the root element is handled uniformly.
     let mut icb = Style::initial();
@@ -366,7 +383,7 @@ pub fn build(dom: &Dom, styles: &[Option<ComputedSet>], base: &crate::url::Url, 
     let container = b.new_box(Kind::Block, icb.clone(), None);
     let mut pa = false;
     b.node(root_el, container, &icb, &mut pa);
-    let mut tree = BoxTree { boxes: b.boxes, root: None };
+    let mut tree = BoxTree { boxes: b.boxes, root: None, svg_urls: b.svg_urls };
     tree.root = tree.boxes[container].children.first().copied();
     if let Some(r) = tree.root {
         tree.fixup(r);
@@ -388,7 +405,7 @@ impl BoxTree {
         if matches!(display, Display::Table) {
             s.border_spacing = parent_style.border_spacing;
         }
-        self.boxes.push(LBox { kind, style: Rc::new(s), node: None, children: Vec::new(), ordinal: None });
+        self.boxes.push(LBox { kind, style: Rc::new(s), node: None, children: Vec::new(), ordinal: None, fc_root: false });
         self.boxes.len() - 1
     }
 
@@ -414,7 +431,7 @@ impl BoxTree {
             Kind::Table => self.fix_table(b),
             Kind::RowGroup => self.fix_rowgroup(b),
             Kind::Row => self.fix_row(b),
-            Kind::Flex | Kind::InlineFlex => self.fix_flex(b),
+            Kind::Flex | Kind::InlineFlex | Kind::Grid | Kind::InlineGrid => self.fix_flex(b),
             Kind::Block | Kind::InlineBlock | Kind::Cell | Kind::Caption => self.fix_block_container(b),
         }
     }
@@ -499,6 +516,7 @@ impl BoxTree {
                         }
                         Kind::InlineBlock => self.boxes[c].kind = Kind::Block,
                         Kind::InlineFlex => self.boxes[c].kind = Kind::Flex,
+                        Kind::InlineGrid => self.boxes[c].kind = Kind::Grid,
                         Kind::Row | Kind::RowGroup | Kind::Cell => {
                             let t = self.anon(Kind::Table, &pst, Display::Table);
                             self.boxes[t].children.push(c);
@@ -513,6 +531,9 @@ impl BoxTree {
             }
         }
         self.flush_flex_run(&mut run, &mut res, &pst);
+        for &c in &res {
+            self.boxes[c].fc_root = true;
+        }
         self.boxes[b].children = res;
     }
 
@@ -608,4 +629,141 @@ impl BoxTree {
         }
         self.boxes[r].children = res;
     }
+}
+
+// ------------------------------------------------------------------ inline SVG
+
+/// SVG element names whose case the HTML parser folded (HTML §13.2.6.5 table).
+const SVG_TAGS: &[&str] = &[
+    "altGlyph", "altGlyphDef", "altGlyphItem", "animateColor", "animateMotion", "animateTransform", "clipPath", "feBlend", "feColorMatrix",
+    "feComponentTransfer", "feComposite", "feConvolveMatrix", "feDiffuseLighting", "feDisplacementMap", "feDistantLight", "feDropShadow",
+    "feFlood", "feFuncA", "feFuncB", "feFuncG", "feFuncR", "feGaussianBlur", "feImage", "feMerge", "feMergeNode", "feMorphology", "feOffset",
+    "fePointLight", "feSpecularLighting", "feSpotLight", "feTile", "feTurbulence", "foreignObject", "glyphRef", "linearGradient",
+    "radialGradient", "textPath",
+];
+/// "Adjust SVG attributes" table.
+const SVG_ATTRS: &[&str] = &[
+    "attributeName", "attributeType", "baseFrequency", "baseProfile", "calcMode", "clipPathUnits", "diffuseConstant", "edgeMode",
+    "filterUnits", "glyphRef", "gradientTransform", "gradientUnits", "kernelMatrix", "kernelUnitLength", "keyPoints", "keySplines",
+    "keyTimes", "lengthAdjust", "limitingConeAngle", "markerHeight", "markerUnits", "markerWidth", "maskContentUnits", "maskUnits",
+    "numOctaves", "pathLength", "patternContentUnits", "patternTransform", "patternUnits", "pointsAtX", "pointsAtY", "pointsAtZ",
+    "preserveAlpha", "preserveAspectRatio", "primitiveUnits", "refX", "refY", "repeatCount", "repeatDur", "requiredExtensions",
+    "requiredFeatures", "specularConstant", "specularExponent", "spreadMethod", "startOffset", "stdDeviation", "stitchTiles",
+    "surfaceScale", "systemLanguage", "tableValues", "targetX", "targetY", "textLength", "viewBox", "viewTarget", "xChannelSelector",
+    "yChannelSelector", "zoomAndPan",
+];
+
+fn fix_case<'s>(table: &[&'s str], name: &str) -> String {
+    table.iter().find(|t| t.eq_ignore_ascii_case(name)).map(|t| t.to_string()).unwrap_or_else(|| name.to_string())
+}
+
+fn xml_escape(s: &str, attr: bool) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' if attr => o.push_str("&quot;"),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+fn serialize_svg(dom: &Dom, n: NodeId, out: &mut String, root_extra: &str) {
+    match &dom.nodes[n].data {
+        NodeData::Text(t) => out.push_str(&xml_escape(t, false)),
+        NodeData::Element(e) => {
+            let name = fix_case(SVG_TAGS, &e.name);
+            out.push('<');
+            out.push_str(&name);
+            for (k, v) in &e.attrs {
+                if !root_extra.is_empty() && (k == "xmlns" || k == "xmlns:xlink" || k == "style") {
+                    continue;
+                }
+                out.push(' ');
+                out.push_str(&fix_case(SVG_ATTRS, k));
+                out.push_str("=\"");
+                out.push_str(&xml_escape(v, true));
+                out.push('"');
+            }
+            out.push_str(root_extra);
+            out.push('>');
+            for &c in &dom.nodes[n].children {
+                serialize_svg(dom, c, out, "");
+            }
+            out.push_str("</");
+            out.push_str(&name);
+            out.push('>');
+        }
+        _ => {}
+    }
+}
+
+/// Serialise an inline <svg> into a standalone SVG document data: URL.
+/// `currentColor` resolves to the element's computed colour, and elements
+/// referenced by `<use href="#id">` elsewhere in the page (icon sprites) are
+/// copied into a <defs> block.
+pub fn svg_data_url(dom: &Dom, n: NodeId, color: &str) -> String {
+    let mut extra = alloc::format!(" xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" style=\"color:{}", color);
+    if let Some(st) = dom.elem(n).and_then(|e| e.attr("style")) {
+        extra.push(';');
+        extra.push_str(&xml_escape(st, true));
+    }
+    extra.push('"');
+    let mut body = String::new();
+    serialize_svg(dom, n, &mut body, &extra);
+    // collect external <use> references
+    let mut ids: Vec<String> = Vec::new();
+    let mut queue: Vec<NodeId> = dom.descendants(n);
+    let mut defs = String::new();
+    let mut guard = 0;
+    while let Some(d) = queue.pop() {
+        guard += 1;
+        if guard > 5000 {
+            break;
+        }
+        if let Some(e) = dom.elem(d) {
+            let href = e.attr("href").or_else(|| e.attr("xlink:href")).unwrap_or("");
+            if let Some(id) = href.strip_prefix('#') {
+                let inside = dom.descendants(n).into_iter().any(|x| dom.elem(x).and_then(|e| e.id()) == Some(id));
+                if !inside && !ids.iter().any(|i| i == id) {
+                    ids.push(id.to_string());
+                    if let Some(t) = dom.descendants(Dom::ROOT).into_iter().find(|&x| dom.elem(x).and_then(|e| e.id()) == Some(id)) {
+                        serialize_svg(dom, t, &mut defs, "");
+                        queue.extend(dom.descendants(t));
+                    }
+                }
+            }
+        }
+    }
+    if !defs.is_empty() {
+        if let Some(gt) = body.find('>') {
+            body.insert_str(gt + 1, &alloc::format!("<defs>{}</defs>", defs));
+        }
+    }
+    let mut url = String::from("data:image/svg+xml;charset=utf-8,");
+    for b in body.bytes() {
+        match b {
+            b'%' => url.push_str("%25"),
+            b'#' => url.push_str("%23"),
+            b'\n' | b'\r' | b'\t' => url.push(' '),
+            _ => url.push(b as char),
+        }
+    }
+    // keep multi-byte UTF-8 intact
+    if !body.is_ascii() {
+        let mut u = String::from("data:image/svg+xml;charset=utf-8,");
+        for ch in body.chars() {
+            match ch {
+                '%' => u.push_str("%25"),
+                '#' => u.push_str("%23"),
+                '\n' | '\r' | '\t' => u.push(' '),
+                c => u.push(c),
+            }
+        }
+        url = u;
+    }
+    url
 }

@@ -1,0 +1,26 @@
+<!DOCTYPE html><title>Flex tests</title>
+<style>
+body{font:14px sans-serif;margin:10px} .c{border:2px solid #333;margin:0 0 10px;background:#eef} .c > *{background:#fca;border:1px solid #c60;padding:4px}
+h4{margin:6px 0 2px}
+</style>
+<h4>1 nav: space-between + align center</h4>
+<div class="c" style="display:flex;justify-content:space-between;align-items:center;height:50px"><b>Logo</b><span>Link A</span><span>Link B</span><button>Go</button></div>
+<h4>2 flex:1 / fixed sidebar</h4>
+<div class="c" style="display:flex;gap:10px"><aside style="width:150px">sidebar fixed 150</aside><main style="flex:1">main flex:1 with a long text that should wrap nicely inside the remaining width of the container without overflowing.</main></div>
+<h4>3 column + center</h4>
+<div class="c" style="display:flex;flex-direction:column;align-items:center;gap:6px"><div>one</div><div style="width:200px">two 200px</div><div>three</div></div>
+<h4>4 wrap cards flex: 1 1 180px</h4>
+<div class="c" style="display:flex;flex-wrap:wrap;gap:8px"><div style="flex:1 1 180px">card 1</div><div style="flex:1 1 180px">card 2 has more text in it</div><div style="flex:1 1 180px">card 3</div><div style="flex:1 1 180px">card 4</div><div style="flex:1 1 180px">card 5</div></div>
+<h4>5 inline-flex badge</h4>
+<p>Before <span class="c" style="display:inline-flex;align-items:center;gap:4px;margin:0"><i>★</i><span>4.5</span></span> after.</p>
+<h4>6 margin-left:auto push + stretch heights</h4>
+<div class="c" style="display:flex"><div>short</div><div>tall<br>tall<br>tall</div><div style="margin-left:auto">pushed right</div></div>
+<h4>7 column flex with flex-grow in fixed height</h4>
+<div class="c" style="display:flex;flex-direction:column;height:150px"><header>header</header><div style="flex:1">grows to fill</div><footer>footer</footer></div>
+<h4>8 row-reverse + align-items:flex-end</h4>
+<div class="c" style="display:flex;flex-direction:row-reverse;align-items:flex-end;height:60px"><div>A</div><div style="padding:15px">B</div><div>C</div></div>
+<h4>9 justify center, nested flex, flex-shrink</h4>
+<div class="c" style="display:flex;justify-content:center"><div style="display:flex;gap:4px;background:#cfc"><span style="background:#fff">x</span><span style="background:#fff">y</span></div></div>
+<div class="c" style="display:flex;width:300px"><div style="width:200px">200 shrink</div><div style="width:200px;flex-shrink:0">200 no shrink</div></div>
+<h4>10 ul nav</h4>
+<ul class="c" style="display:flex;list-style:none;padding:0;gap:16px"><li>Home</li><li>About</li><li>Contact</li></ul>

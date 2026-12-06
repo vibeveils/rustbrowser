@@ -98,10 +98,58 @@ pub struct Page {
     meta_dark: bool,
     pub hover: Option<NodeId>,
     last_layout: (f32, f32),
+    /// Image URLs discovered during layout (inline <svg>) that the host must load.
+    new_images: Vec<String>,
+    /// Cascade data per colour scheme ([light UA, dark UA]); rebuilt when sheets change.
+    resolvers: [Option<Resolver>; 2],
+    style_cache: Option<(StyleKey, Vec<Option<style::ComputedSet>>)>,
+    /// Bumped when form state that selectors can see (:checked) changes.
+    style_gen: u64,
+    /// @font-face rules already handed to the host
+    fonts_reported: alloc::collections::BTreeSet<String>,
+}
+
+#[derive(PartialEq)]
+struct StyleKey {
+    vw: u32,
+    vh: u32,
+    dark: bool,
+    hover: Vec<NodeId>,
+    gen: u64,
+}
+
+impl Page {
+    fn resolver(&mut self, dark_ua: bool, ua: &(css::Stylesheet, css::Stylesheet)) -> &mut Resolver {
+        let i = dark_ua as usize;
+        if self.resolvers[i].is_none() {
+            let mut r = Resolver::new();
+            r.sheets.add(Origin::UserAgent, ua.0.clone());
+            if dark_ua {
+                r.sheets.add(Origin::UserAgent, ua.1.clone());
+            }
+            let mut order = Vec::new();
+            for &s in &self.top_slots {
+                flatten_slots(&self.slots, s, &mut order);
+            }
+            for s in order {
+                if let Some(sheet) = &self.slots[s].sheet {
+                    r.sheets.add(Origin::Author, rebase_sheet(sheet, &self.slots[s]));
+                }
+            }
+            self.styles_dirty = false;
+            self.resolvers[i] = Some(r);
+        }
+        self.resolvers[i].as_mut().unwrap()
+    }
 }
 
 pub struct Engine {
     pub page: Option<Page>,
+    /// Pages of tabs that are not currently selected.
+    parked: BTreeMap<u32, Page>,
+    current_tab: u32,
+    /// The parsed UA stylesheets (light, dark additions), parsed once.
+    ua_sheets: (css::Stylesheet, css::Stylesheet),
     pub jar: cookies::Jar,
     pub dark: bool,
     has_hover: bool,
@@ -114,7 +162,27 @@ pub struct Engine {
 
 impl Engine {
     pub fn new() -> Engine {
-        Engine { page: None, jar: cookies::Jar::default(), dark: false, has_hover: false, measurer: Measurer::new(), body: Vec::new(), content_type: String::new(), out: Vec::new() }
+        Engine { page: None, parked: BTreeMap::new(), current_tab: 0, ua_sheets: (css::parse_stylesheet(style::UA_CSS), css::parse_stylesheet(style::UA_DARK_CSS)), jar: cookies::Jar::default(), dark: false, has_hover: false, measurer: Measurer::new(), body: Vec::new(), content_type: String::new(), out: Vec::new() }
+    }
+
+    /// Make tab `id` current: subsequent calls operate on its page.
+    pub fn select_tab(&mut self, id: u32) {
+        if id == self.current_tab {
+            return;
+        }
+        if let Some(p) = self.page.take() {
+            self.parked.insert(self.current_tab, p);
+        }
+        self.page = self.parked.remove(&id);
+        self.current_tab = id;
+    }
+
+    pub fn close_tab(&mut self, id: u32) {
+        if id == self.current_tab {
+            self.page = None;
+        } else {
+            self.parked.remove(&id);
+        }
     }
 
     pub fn set_body(&mut self, body: Vec<u8>, ct: &str) {
@@ -167,6 +235,11 @@ impl Engine {
             meta_dark: false,
             hover: None,
             last_layout: (0.0, 0.0),
+            new_images: Vec::new(),
+            resolvers: [None, None],
+            style_cache: None,
+            style_gen: 0,
+            fonts_reported: alloc::collections::BTreeSet::new(),
         };
         for n in page.dom.descendants(Dom::ROOT) {
             if let Some(e) = page.dom.elem(n) {
@@ -274,7 +347,7 @@ impl Engine {
                 }
             }
         }
-        let mut out = Vec::new();
+        let mut out: Vec<String> = page.new_images.drain(..).map(|u| json_str(&u)).collect();
         for u in urls {
             if !page.images.contains_key(&u) {
                 page.images.insert(u.clone(), ImgState::Loading);
@@ -282,6 +355,99 @@ impl Engine {
             }
         }
         format!("[{}]", out.join(","))
+    }
+
+    /// New @font-face rules as JSON: [{family, weight, style, src: [[url, format], ...]}]
+    pub fn font_faces_json(&mut self) -> String {
+        let page = match self.page.as_mut() {
+            Some(p) => p,
+            None => return "[]".into(),
+        };
+        let mut out = Vec::new();
+        for slot in &page.slots {
+            let sheet = match &slot.sheet {
+                Some(s) => s,
+                None => continue,
+            };
+            let base = Url::parse(&slot.url).unwrap_or_else(|_| page.base.clone());
+            for decls in &sheet.font_faces {
+                let get = |n: &str| decls.iter().rev().find(|d| d.name == n).map(|d| &d.value);
+                let family = match get("font-family") {
+                    Some(v) => v
+                        .iter()
+                        .filter_map(|c| match c {
+                            css::CV::T(css::Tok::Str(s)) | css::CV::T(css::Tok::Ident(s)) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    None => continue,
+                };
+                let plain = |v: Option<&Vec<css::CV>>| -> String {
+                    v.map(|v| {
+                        v.iter()
+                            .filter_map(|c| match c {
+                                css::CV::T(css::Tok::Ident(s)) => Some(s.clone()),
+                                css::CV::T(css::Tok::Number(n)) => Some(format!("{}", *n as i32)),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default()
+                };
+                let mut srcs = Vec::new();
+                if let Some(v) = get("src") {
+                    for part in v.split(|c| matches!(c, css::CV::T(css::Tok::Comma))) {
+                        let mut url = None;
+                        let mut fmt = String::new();
+                        for c in part {
+                            match c {
+                                css::CV::T(css::Tok::Url(u)) => url = Some(u.clone()),
+                                css::CV::Func(f, args) if f == "url" => {
+                                    url = args.iter().find_map(|a| if let css::CV::T(css::Tok::Str(s)) = a { Some(s.clone()) } else { None })
+                                }
+                                css::CV::Func(f, args) if f == "format" => {
+                                    fmt = args.iter().find_map(|a| match a {
+                                        css::CV::T(css::Tok::Str(s)) | css::CV::T(css::Tok::Ident(s)) => Some(s.to_ascii_lowercase()),
+                                        _ => None,
+                                    }).unwrap_or_default()
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(u) = url.and_then(|u| base.join(&u).ok()) {
+                            srcs.push(format!("[{},{}]", json_str(&u.serialize()), json_str(&fmt)));
+                        }
+                    }
+                }
+                if srcs.is_empty() {
+                    continue;
+                }
+                let weight = plain(get("font-weight"));
+                let style = plain(get("font-style"));
+                let key = format!("{}|{}|{}|{}", family, weight, style, srcs.join(","));
+                if !page.fonts_reported.insert(key) {
+                    continue;
+                }
+                out.push(format!(
+                    "{{\"family\":{},\"weight\":{},\"style\":{},\"src\":[{}]}}",
+                    json_str(&family),
+                    json_str(&weight),
+                    json_str(&style),
+                    srcs.join(",")
+                ));
+            }
+        }
+        format!("[{}]", out.join(","))
+    }
+
+    /// Web fonts changed: text widths and metrics must be measured again.
+    pub fn fonts_changed(&mut self) {
+        self.measurer = Measurer::new();
+        if let Some(p) = self.page.as_mut() {
+            p.style_cache = None; // ascent/descent are stored in computed styles
+        }
     }
 
     pub fn add_stylesheet(&mut self, id: usize, bytes: &[u8], ct: &str) -> String {
@@ -310,23 +476,6 @@ impl Engine {
             None => return 0.0,
         };
         page.last_layout = (vw, vh);
-        let make = |page: &Page, dark_ua: bool| -> Resolver {
-            let mut resolver = Resolver::new();
-            resolver.sheets.add(Origin::UserAgent, css::parse_stylesheet(style::UA_CSS));
-            if dark_ua {
-                resolver.sheets.add(Origin::UserAgent, css::parse_stylesheet(style::UA_DARK_CSS));
-            }
-            let mut order = Vec::new();
-            for &s in &page.top_slots {
-                flatten_slots(&page.slots, s, &mut order);
-            }
-            for s in order {
-                if let Some(sheet) = &page.slots[s].sheet {
-                    resolver.sheets.add(Origin::Author, rebase_sheet(sheet, &page.slots[s]));
-                }
-            }
-            resolver
-        };
         // :hover applies to the hovered element and all its ancestors
         let mut chain = Vec::new();
         let mut cur = page.hover;
@@ -334,19 +483,49 @@ impl Engine {
             chain.push(n);
             cur = page.dom.nodes.get(n).and_then(|x| x.parent);
         }
-        let mut resolver = make(page, false);
-        let mut styles = resolver.compute_all(&page.dom, vw, vh, self.dark, &chain);
-        if self.dark {
-            // The page opts in to dark UA colours via color-scheme (CSS Color Adjust 1).
-            let root_dark = page.dom.document_element().and_then(|r| styles[r].as_ref()).map(|s| s.normal.color_scheme_dark).unwrap_or(false);
-            if root_dark || page.meta_dark {
-                resolver = make(page, true);
-                styles = resolver.compute_all(&page.dom, vw, vh, self.dark, &chain);
+        // Computed styles only depend on the sheets, viewport, colour scheme,
+        // hover chain and form state; re-use them when only images changed.
+        let key = StyleKey { vw: vw.to_bits(), vh: vh.to_bits(), dark: self.dark, hover: chain.clone(), gen: page.style_gen };
+        let cached = !page.styles_dirty && page.style_cache.as_ref().map(|(k, _)| *k == key).unwrap_or(false);
+        if !cached {
+            if page.styles_dirty {
+                page.resolvers = [None, None];
+            }
+            let ua = &self.ua_sheets;
+            page.resolver(false, ua);
+            let r = page.resolvers[0].as_mut().unwrap();
+            let mut styles = r.compute_all(&page.dom, vw, vh, self.dark, &chain);
+            let mut has_hover = r.sheets.has_hover();
+            if self.dark {
+                // The page opts in to dark UA colours via color-scheme (CSS Color Adjust 1).
+                let root_dark = page.dom.document_element().and_then(|r| styles[r].as_ref()).map(|s| s.normal.color_scheme_dark).unwrap_or(false);
+                if root_dark || page.meta_dark {
+                    page.resolver(true, ua);
+                    let r = page.resolvers[1].as_mut().unwrap();
+                    styles = r.compute_all(&page.dom, vw, vh, self.dark, &chain);
+                    has_hover = r.sheets.has_hover();
+                }
+            }
+            self.has_hover = has_hover;
+            // real ascent/descent for each font (drives line-height: normal and baselines)
+            for set in styles.iter_mut().flatten() {
+                for st in [Some(&mut set.normal), set.before.as_mut(), set.after.as_mut()].into_iter().flatten() {
+                    let (a, d) = self.measurer.metrics(&st.font_css(), st.font_size);
+                    st.ascent = a;
+                    st.descent = d;
+                }
+            }
+            page.style_cache = Some((key, styles));
+        }
+        let styles = &page.style_cache.as_ref().unwrap().1;
+        page.styles_dirty = false;
+        let mut tree = boxtree::build(&page.dom, styles, &page.base, boxtree::FormState { values: &page.values, checked: &page.checked });
+        for u in core::mem::take(&mut tree.svg_urls) {
+            if !page.images.contains_key(&u) {
+                page.images.insert(u.clone(), ImgState::Loading);
+                page.new_images.push(u);
             }
         }
-        self.has_hover = resolver.sheets.has_hover();
-        page.styles_dirty = false;
-        let tree = boxtree::build(&page.dom, &styles, &page.base, boxtree::FormState { values: &page.values, checked: &page.checked });
         let l = layout::Layout::new(&page.dom, tree, &mut self.measurer, &page.images, &page.base, vw, vh);
         let out = l.run();
         let h = out.height;
@@ -559,6 +738,7 @@ impl Engine {
             Some(p) => p,
             None => return,
         };
+        p.style_gen += 1;
         let e = match p.dom.elem(node) {
             Some(e) => e.clone(),
             None => return,
@@ -1018,8 +1198,33 @@ mod abi {
     #[no_mangle]
     pub unsafe extern "C" fn image_state(p: *const u8, n: usize, w: f32, h: f32, ok: i32) {
         if let Some(pg) = eng().page.as_mut() {
-            pg.images.insert(s(p, n).to_string(), if ok != 0 { ImgState::Loaded(w, h) } else { ImgState::Failed });
+            pg.images.insert(s(p, n).to_string(), match ok {
+                0 => ImgState::Failed,
+                2 => ImgState::RatioOnly(w, h),
+                _ => ImgState::Loaded(w, h),
+            });
         }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn select_tab(id: u32) {
+        eng().select_tab(id);
+    }
+
+    #[no_mangle]
+    pub extern "C" fn close_tab(id: u32) {
+        eng().close_tab(id);
+    }
+
+    #[no_mangle]
+    pub extern "C" fn font_faces() {
+        let r = eng().font_faces_json();
+        out_s(r);
+    }
+
+    #[no_mangle]
+    pub extern "C" fn fonts_changed() {
+        eng().fonts_changed();
     }
 
     #[no_mangle]

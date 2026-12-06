@@ -109,12 +109,14 @@ pub enum Display {
     TableColumnGroup,
     Flex,
     InlineFlex,
+    Grid,
+    InlineGrid,
     Contents,
 }
 
 impl Display {
     pub fn is_inline_level(&self) -> bool {
-        matches!(self, Display::Inline | Display::InlineBlock | Display::InlineTable | Display::InlineFlex)
+        matches!(self, Display::Inline | Display::InlineBlock | Display::InlineTable | Display::InlineFlex | Display::InlineGrid)
     }
 }
 
@@ -274,6 +276,9 @@ pub struct Style {
     pub border_spacing: f32,
     pub custom: CustomProps,
     pub cursor_pointer: bool,
+    /// Font ascent/descent as fractions of font-size (measured from the real font).
+    pub ascent: f32,
+    pub descent: f32,
     /// `color-scheme` includes `dark`
     pub color_scheme_dark: bool,
     /// Decorations propagated from ancestors (underline=1, overline=2, line-through=4) and their colour.
@@ -316,6 +321,7 @@ pub struct Style {
     pub flex_reverse: bool,
     pub flex_wrap: bool,
     pub justify_content: Justify,
+    pub justify_content_explicit: bool,
     pub align_items: AlignItems,
     pub align_self: Option<AlignItems>,
     pub flex_grow: f32,
@@ -325,6 +331,45 @@ pub struct Style {
     pub row_gap: f32,
     pub column_gap: f32,
     pub box_shadow: bool,
+    // CSS Grid (container)
+    pub grid_cols: Vec<TrackDef>,
+    pub grid_rows: Vec<TrackDef>,
+    pub grid_auto_rows: Option<TrackSize>,
+    pub grid_auto_cols: Option<TrackSize>,
+    pub grid_areas: Vec<Vec<String>>,
+    pub grid_flow_column: bool,
+    pub justify_items: AlignItems,
+    // CSS Grid (item)
+    pub grid_col: (GridLine, GridLine),
+    pub grid_row: (GridLine, GridLine),
+    pub grid_area: Option<String>,
+    pub justify_self: Option<AlignItems>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TrackSize {
+    Len(LP),
+    Fr(f32),
+    Auto,
+    MinContent,
+    MaxContent,
+    MinMax(alloc::boxed::Box<TrackSize>, alloc::boxed::Box<TrackSize>),
+    FitContent(LP),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TrackDef {
+    Track(TrackSize),
+    /// repeat(auto-fill | auto-fit, ...)
+    AutoRepeat { fit: bool, tracks: Vec<TrackSize> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum GridLine {
+    Auto,
+    Line(i32),
+    Span(u32),
+    Name(String),
 }
 
 impl Style {
@@ -351,6 +396,8 @@ impl Style {
             border_spacing: 0.0,
             custom: Rc::new(BTreeMap::new()),
             cursor_pointer: false,
+            ascent: 0.9,
+            descent: 0.25,
             color_scheme_dark: false,
             deco_inherited: 0,
             deco_color: Color::BLACK,
@@ -390,6 +437,7 @@ impl Style {
             flex_reverse: false,
             flex_wrap: false,
             justify_content: Justify::Start,
+            justify_content_explicit: false,
             align_items: AlignItems::Stretch,
             align_self: None,
             flex_grow: 0.0,
@@ -399,6 +447,17 @@ impl Style {
             row_gap: 0.0,
             column_gap: 0.0,
             box_shadow: false,
+            grid_cols: Vec::new(),
+            grid_rows: Vec::new(),
+            grid_auto_rows: None,
+            grid_auto_cols: None,
+            grid_areas: Vec::new(),
+            grid_flow_column: false,
+            justify_items: AlignItems::Stretch,
+            grid_col: (GridLine::Auto, GridLine::Auto),
+            grid_row: (GridLine::Auto, GridLine::Auto),
+            grid_area: None,
+            justify_self: None,
         }
     }
 
@@ -427,6 +486,8 @@ impl Style {
         s.border_spacing = parent.border_spacing;
         s.custom = parent.custom.clone();
         s.cursor_pointer = parent.cursor_pointer;
+        s.ascent = parent.ascent;
+        s.descent = parent.descent;
         s.color_scheme_dark = parent.color_scheme_dark;
         // text-decoration is not inherited but propagates to in-flow descendants.
         s.deco_inherited = parent.deco_inherited | parent.text_decoration;
@@ -436,7 +497,7 @@ impl Style {
 
     pub fn line_height_px(&self) -> f32 {
         match self.line_height {
-            LineHeight::Normal => self.font_size * 1.2,
+            LineHeight::Normal => self.font_size * (self.ascent + self.descent),
             LineHeight::Number(n) => n * self.font_size,
             LineHeight::Px(p) => p,
         }
@@ -1095,7 +1156,9 @@ pub fn is_supported_property(name: &str) -> bool {
         | "font-family" | "line-height" | "text-align" | "text-decoration" | "margin" | "padding" | "border" | "width" | "height"
         | "max-width" | "min-width" | "max-height" | "min-height" | "position" | "float" | "flex" | "flex-direction" | "flex-wrap"
         | "justify-content" | "align-items" | "gap" | "white-space" | "list-style" | "list-style-type" | "visibility" | "box-sizing"
-        | "opacity" | "content" | "border-radius" | "text-transform" | "vertical-align" | "letter-spacing" | "clear")
+        | "opacity" | "content" | "border-radius" | "text-transform" | "vertical-align" | "letter-spacing" | "clear"
+        | "grid-template-columns" | "grid-template-rows" | "grid-template-areas" | "grid-area" | "grid-column" | "grid-row" | "grid-auto-flow"
+        | "align-self" | "justify-self" | "justify-items" | "row-gap" | "column-gap" | "order" | "flex-grow" | "flex-shrink" | "flex-basis")
 }
 
 fn has_var(v: &[CV]) -> bool {
@@ -1286,6 +1349,7 @@ fn adjust_style(dom: &Dom, el: NodeId, st: &mut Style, _parent: &Style) {
             Display::Inline | Display::InlineBlock => Display::Block,
             Display::InlineTable => Display::Table,
             Display::InlineFlex => Display::Flex,
+            Display::InlineGrid => Display::Grid,
             Display::TableRow | Display::TableCell | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup
             | Display::TableCaption | Display::TableColumn | Display::TableColumnGroup => Display::Block,
             d => d,
@@ -1904,7 +1968,10 @@ fn copy_prop(dst: &mut Style, src: &Style, name: &str) {
             dst.flex_reverse = src.flex_reverse
         }
         "flex-wrap" => dst.flex_wrap = src.flex_wrap,
-        "justify-content" => dst.justify_content = src.justify_content,
+        "justify-content" => {
+            dst.justify_content = src.justify_content;
+            dst.justify_content_explicit = src.justify_content_explicit
+        }
         "align-items" => dst.align_items = src.align_items,
         "align-self" => dst.align_self = src.align_self,
         "flex-grow" => dst.flex_grow = src.flex_grow,
@@ -1912,6 +1979,20 @@ fn copy_prop(dst: &mut Style, src: &Style, name: &str) {
         "flex-basis" => dst.flex_basis = src.flex_basis,
         "row-gap" => dst.row_gap = src.row_gap,
         "column-gap" => dst.column_gap = src.column_gap,
+        "grid-template-columns" => dst.grid_cols = src.grid_cols.clone(),
+        "grid-template-rows" => dst.grid_rows = src.grid_rows.clone(),
+        "grid-template-areas" => dst.grid_areas = src.grid_areas.clone(),
+        "grid-auto-rows" => dst.grid_auto_rows = src.grid_auto_rows.clone(),
+        "grid-auto-columns" => dst.grid_auto_cols = src.grid_auto_cols.clone(),
+        "grid-column" | "grid-column-start" | "grid-column-end" => dst.grid_col = src.grid_col.clone(),
+        "grid-row" | "grid-row-start" | "grid-row-end" => dst.grid_row = src.grid_row.clone(),
+        "grid-area" => {
+            dst.grid_area = src.grid_area.clone();
+            dst.grid_col = src.grid_col.clone();
+            dst.grid_row = src.grid_row.clone()
+        }
+        "justify-items" => dst.justify_items = src.justify_items,
+        "justify-self" => dst.justify_self = src.justify_self,
         "cursor" => dst.cursor_pointer = src.cursor_pointer,
         "color-scheme" => dst.color_scheme_dark = src.color_scheme_dark,
         _ => {
@@ -2169,10 +2250,9 @@ fn set_property(st: &mut Style, parent: &Style, name: &str, v: &[CV], ctx: &Ctx)
             } else if has("inline-flex") || has("-webkit-inline-box") || has("-webkit-inline-flex") {
                 Display::InlineFlex
             } else if has("grid") {
-                // Grid layout is approximated by wrapping flex rows.
-                if inline_outer { Display::InlineBlock } else { Display::Block }
+                if inline_outer { Display::InlineGrid } else { Display::Grid }
             } else if has("inline-grid") {
-                Display::InlineBlock
+                Display::InlineGrid
             } else if has("table") {
                 if inline_outer { Display::InlineTable } else { Display::Table }
             } else if has("inline-table") {
@@ -2203,12 +2283,6 @@ fn set_property(st: &mut Style, parent: &Style, name: &str, v: &[CV], ctx: &Ctx)
                 return;
             };
             st.display = d;
-            if has("grid") || has("inline-grid") {
-                // treat grid containers as wrapping flex rows of their items
-                st.display = if d == Display::InlineBlock { Display::InlineFlex } else { Display::Flex };
-                st.flex_wrap = true;
-                st.flex_row = true;
-            }
         }
         "position" => {
             if let Some(i) = id {
@@ -2339,6 +2413,7 @@ fn set_property(st: &mut Style, parent: &Style, name: &str, v: &[CV], ctx: &Ctx)
         "justify-content" => {
             let ids: Vec<String> = w.iter().filter_map(|c| ident(c)).collect();
             let last = ids.last().cloned().unwrap_or_default();
+            st.justify_content_explicit = !matches!(last.as_str(), "normal" | "stretch" | "");
             st.justify_content = match last.as_str() {
                 "flex-end" | "end" | "right" => Justify::End,
                 "center" => Justify::Center,
@@ -2396,6 +2471,84 @@ fn set_property(st: &mut Style, parent: &Style, name: &str, v: &[CV], ctx: &Ctx)
             }
         }
         "box-shadow" => st.box_shadow = id.as_deref() != Some("none"),
+        "grid-template-columns" => {
+            if let Some(t) = parse_track_list(v, ctx) {
+                st.grid_cols = t;
+            }
+        }
+        "grid-template-rows" => {
+            if let Some(t) = parse_track_list(v, ctx) {
+                st.grid_rows = t;
+            }
+        }
+        "grid-auto-rows" | "grid-auto-columns" => {
+            let t = parse_track_list(v, ctx).and_then(|l| l.into_iter().find_map(|d| if let TrackDef::Track(t) = d { Some(t) } else { None }));
+            if name == "grid-auto-rows" { st.grid_auto_rows = t } else { st.grid_auto_cols = t }
+        }
+        "grid-auto-flow" => st.grid_flow_column = w.iter().any(|c| ident(c).as_deref() == Some("column")),
+        "grid-template-areas" => {
+            st.grid_areas = w
+                .iter()
+                .filter_map(|c| if let CV::T(Tok::Str(s)) = c { Some(s.split_ascii_whitespace().map(|x| if x.chars().all(|c| c == '.') { String::new() } else { x.to_string() }).collect()) } else { None })
+                .collect();
+        }
+        "grid-template" => {
+            // only the common "areas + rows / columns" forms: take the strings and the part after '/'
+            let parts: Vec<&[CV]> = v.splitn(2, |c| matches!(c, CV::T(Tok::Delim('/')))).collect();
+            let strings: Vec<Vec<String>> = words(parts[0]).iter().filter_map(|c| if let CV::T(Tok::Str(s)) = c { Some(s.split_ascii_whitespace().map(|x| if x.chars().all(|c| c == '.') { String::new() } else { x.to_string() }).collect()) } else { None }).collect();
+            if !strings.is_empty() {
+                st.grid_areas = strings;
+            } else if let Some(t) = parse_track_list(parts[0], ctx) {
+                st.grid_rows = t;
+            }
+            if let Some(cols) = parts.get(1).and_then(|p| parse_track_list(p, ctx)) {
+                st.grid_cols = cols;
+            }
+        }
+        "grid-column" | "grid-row" => {
+            let mut it = v.splitn(2, |c| matches!(c, CV::T(Tok::Delim('/'))));
+            let a = parse_grid_line(it.next().unwrap_or(&[]));
+            let b = it.next().map(parse_grid_line).unwrap_or(match &a {
+                GridLine::Name(n) => GridLine::Name(n.clone()),
+                _ => GridLine::Auto,
+            });
+            if name == "grid-column" { st.grid_col = (a, b) } else { st.grid_row = (a, b) }
+        }
+        "grid-column-start" => st.grid_col.0 = parse_grid_line(v),
+        "grid-column-end" => st.grid_col.1 = parse_grid_line(v),
+        "grid-row-start" => st.grid_row.0 = parse_grid_line(v),
+        "grid-row-end" => st.grid_row.1 = parse_grid_line(v),
+        "grid-area" => {
+            let parts: Vec<&[CV]> = v.split(|c| matches!(c, CV::T(Tok::Delim('/')))).collect();
+            if parts.len() == 1 {
+                if let GridLine::Name(n) = parse_grid_line(parts[0]) {
+                    st.grid_area = Some(n);
+                    return;
+                }
+            }
+            let g = |i: usize| parts.get(i).map(|p| parse_grid_line(p)).unwrap_or(GridLine::Auto);
+            st.grid_area = None;
+            st.grid_row = (g(0), g(2));
+            st.grid_col = (g(1), g(3));
+        }
+        "justify-items" | "justify-self" => {
+            let ids: Vec<String> = w.iter().filter_map(|c| ident(c)).collect();
+            let last = ids.last().cloned().unwrap_or_default();
+            let a = match last.as_str() {
+                "start" | "flex-start" | "self-start" | "left" => Some(AlignItems::Start),
+                "end" | "flex-end" | "self-end" | "right" => Some(AlignItems::End),
+                "center" => Some(AlignItems::Center),
+                "stretch" | "normal" => Some(AlignItems::Stretch),
+                _ => None,
+            };
+            if name == "justify-items" {
+                if let Some(a) = a {
+                    st.justify_items = a;
+                }
+            } else {
+                st.justify_self = a;
+            }
+        }
         _ => {
             // side longhands
             if let Some(rest) = name.strip_prefix("margin-") {
@@ -2449,6 +2602,85 @@ fn set_property(st: &mut Style, parent: &Style, name: &str, v: &[CV], ctx: &Ctx)
                 }
             }
         }
+    }
+}
+
+// --------------------------------------------------------- grid value parsing
+
+fn parse_track_size(c: &CV, ctx: &Ctx) -> Option<TrackSize> {
+    Some(match c {
+        CV::T(Tok::Dimension(n, u)) if u == "fr" => TrackSize::Fr(n.max(0.0)),
+        CV::T(Tok::Ident(i)) => match i.to_ascii_lowercase().as_str() {
+            "auto" => TrackSize::Auto,
+            "min-content" => TrackSize::MinContent,
+            "max-content" => TrackSize::MaxContent,
+            _ => return None,
+        },
+        CV::Func(f, args) if f == "minmax" => {
+            let parts: Vec<Vec<&CV>> = args.split(|a| matches!(a, CV::T(Tok::Comma))).map(skip_ws).collect();
+            if parts.len() != 2 || parts[0].len() != 1 || parts[1].len() != 1 {
+                return None;
+            }
+            TrackSize::MinMax(alloc::boxed::Box::new(parse_track_size(parts[0][0], ctx)?), alloc::boxed::Box::new(parse_track_size(parts[1][0], ctx)?))
+        }
+        CV::Func(f, args) if f == "fit-content" => TrackSize::FitContent(skip_ws(args).first().and_then(|a| parse_lp(a, ctx))?),
+        c => TrackSize::Len(parse_lp(c, ctx).filter(|l| !l.is_auto())?),
+    })
+}
+
+/// <track-list> | <auto-track-list> (CSS Grid 1 §7.2), line names ignored.
+fn parse_track_list(v: &[CV], ctx: &Ctx) -> Option<Vec<TrackDef>> {
+    let mut out = Vec::new();
+    for c in words(v) {
+        match c {
+            CV::Block('[', _) => {}
+            CV::T(Tok::Ident(i)) if i.eq_ignore_ascii_case("none") => return Some(Vec::new()),
+            CV::T(Tok::Ident(i)) if i.eq_ignore_ascii_case("subgrid") || i.eq_ignore_ascii_case("masonry") => return None,
+            CV::Func(f, args) if f == "repeat" => {
+                let mut parts = args.splitn(2, |a| matches!(a, CV::T(Tok::Comma)));
+                let count = skip_ws(parts.next().unwrap_or(&[]));
+                let tracks: Vec<TrackSize> = words(parts.next().unwrap_or(&[])).into_iter().filter(|t| !matches!(t, CV::Block('[', _))).map(|t| parse_track_size(t, ctx)).collect::<Option<Vec<_>>>()?;
+                if tracks.is_empty() {
+                    return None;
+                }
+                match count.first() {
+                    Some(CV::T(Tok::Number(n))) => {
+                        for _ in 0..(*n as usize).clamp(1, 1000) {
+                            out.extend(tracks.iter().cloned().map(TrackDef::Track));
+                        }
+                    }
+                    Some(CV::T(Tok::Ident(i))) if i.eq_ignore_ascii_case("auto-fill") || i.eq_ignore_ascii_case("auto-fit") => {
+                        out.push(TrackDef::AutoRepeat { fit: i.eq_ignore_ascii_case("auto-fit"), tracks });
+                    }
+                    _ => return None,
+                }
+            }
+            c => out.push(TrackDef::Track(parse_track_size(c, ctx)?)),
+        }
+    }
+    Some(out)
+}
+
+fn parse_grid_line(v: &[CV]) -> GridLine {
+    let w = words(v);
+    let mut span = false;
+    let mut num: Option<i32> = None;
+    let mut name: Option<String> = None;
+    for c in &w {
+        match c {
+            CV::T(Tok::Ident(i)) if i.eq_ignore_ascii_case("span") => span = true,
+            CV::T(Tok::Ident(i)) if i.eq_ignore_ascii_case("auto") => return GridLine::Auto,
+            CV::T(Tok::Ident(i)) => name = Some(i.clone()),
+            CV::T(Tok::Number(n)) => num = Some(*n as i32),
+            _ => {}
+        }
+    }
+    match (span, num, name) {
+        (true, Some(n), _) => GridLine::Span(n.max(1) as u32),
+        (true, None, _) => GridLine::Span(1),
+        (false, Some(n), _) if n != 0 => GridLine::Line(n),
+        (false, None, Some(n)) => GridLine::Name(n),
+        _ => GridLine::Auto,
     }
 }
 

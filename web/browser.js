@@ -43,6 +43,15 @@ function call(name, ...args) {
 
 const imports = {
   env: {
+    // Real font ascent/descent (what Chrome uses for line-height: normal).
+    js_font_metrics(fp, fl, outp) {
+      const font = readStr(fp, fl);
+      if (font !== measureFont) { measureCtx.font = font; measureFont = font; }
+      const m = measureCtx.measureText('Hg');
+      const f = new Float32Array(W.memory.buffer, outp, 2);
+      f[0] = m.fontBoundingBoxAscent || 0;
+      f[1] = m.fontBoundingBoxDescent || 0;
+    },
     js_measure(fp, fl, tp, tl) {
       const font = readStr(fp, fl);
       if (font !== measureFont) { measureCtx.font = font; measureFont = font; }
@@ -56,17 +65,10 @@ const $ = (id) => document.getElementById(id);
 const view = $('view'), spacer = $('spacer'), canvas = $('canvas'), ctx = canvas.getContext('2d');
 const addr = $('addr'), statusEl = $('status'), modeEl = $('mode');
 
+// Global (not per-tab) state. Per-tab state lives in the tab objects below.
 const state = {
   relay: false,
   relayTls: false,
-  hist: { idx: 0, max: 0, list: [], native: true }, // session history (mirrors window.history)
-  lastLayoutMs: 0,
-  url: 'about:home',
-  docHeight: 0,
-  docWidth: 0,
-  bg: '#ffffff',
-  images: new Map(), // url -> ImageBitmap|HTMLImageElement
-  loadId: 0,
   relayoutTimer: 0,
   overlay: null,
 };
@@ -77,6 +79,8 @@ function status(msg) { statusEl.textContent = msg || ''; }
 
 const builtin = {
   'about:blank': '',
+  'about:history': (q) => historyPage(q),
+  'about:tabs': () => tabsPage(),
   'about:home': () => document.getElementById('home-page').textContent,
   'about:demo': () => document.getElementById('demo-page').textContent,
   'about:tables': () => document.getElementById('tables-page').textContent,
@@ -166,65 +170,387 @@ async function fetchFollow(url, method, body, ctype, wantBytes) {
   throw new Error('Too many redirects');
 }
 
+// ------------------------------------------------------------------ tabs
+
+// Every tab owns its engine page (the engine keeps one page per tab id), its
+// session history and the decoded images / fonts of its document. Work for a
+// background tab runs inside withTab(), which selects that tab's page in the
+// engine for the duration of a synchronous block and then re-selects the
+// active tab, so UI code can always assume the active tab is selected.
+let tabSeq = 1;
+const tabs = [];
+let T = null; // the active tab
+
+function newTab(url) {
+  return {
+    id: tabSeq++, url: url || 'about:blank', title: 'New Tab',
+    hist: { list: [], idx: -1 },
+    images: new Map(), animated: new Set(), patterns: new WeakMap(), fonts: [],
+    loadId: 0, loading: false, holding: false, loaded: false, pendingScroll: 0, needsLoad: false,
+    docHeight: 0, docWidth: 0, bg: '#ffffff', scroll: 0, lastLayoutMs: 0, status: '',
+  };
+}
+
+function withTab(tab, fn) {
+  W.select_tab(tab.id);
+  try { return fn(); } finally { if (T) W.select_tab(T.id); }
+}
+
+function openTab(url, { activate = true, after = T } = {}) {
+  const tab = newTab(url);
+  const i = after ? tabs.indexOf(after) + 1 : tabs.length;
+  tabs.splice(i, 0, tab);
+  if (activate) { switchTab(tab); navigate(url, { tab }); }
+  else { navigate(url, { tab }); }
+  renderTabs();
+  saveSession();
+  return tab;
+}
+
+function switchTab(tab) {
+  if (T === tab) return;
+  if (T) T.scroll = view.scrollTop;
+  closeOverlay(); hideMenu(); clearSelectionSilently();
+  T = tab;
+  W.select_tab(tab.id);
+  addr.value = tab.url;
+  document.title = tab.title + ' — RustWasm Browser';
+  updateNav();
+  setLoadingUI(tab.loading);
+  status(tab.status);
+  renderTabs();
+  if (tab.needsLoad) {
+    tab.needsLoad = false;
+    const e = tab.hist.list[tab.hist.idx];
+    navigate(tab.url, { tab, push: false, scroll: e ? e.scroll : 0 });
+  } else if (!tab.holding) {
+    relayout();
+    view.scrollTop = tab.scroll;
+  }
+  saveSession();
+}
+
+function closeTab(tab) {
+  const i = tabs.indexOf(tab);
+  if (i < 0) return;
+  tab.loadId++;
+  freeImages(tab);
+  W.close_tab(tab.id);
+  tabs.splice(i, 1);
+  if (!tabs.length) { openTab('about:home'); return; }
+  if (T === tab) { T = null; switchTab(tabs[Math.min(i, tabs.length - 1)]); }
+  renderTabs();
+  saveSession();
+}
+
+const tabsEl = $('tabs');
+function renderTabs() {
+  tabsEl.replaceChildren();
+  for (const tab of tabs) {
+    const el = document.createElement('div');
+    el.className = 'tab' + (tab === T ? ' active' : '') + (tab.loading ? ' loading' : '');
+    el.title = tab.title + '\n' + tab.url;
+    el.setAttribute('role', 'tab');
+    const label = document.createElement('span');
+    label.className = 'tab-title';
+    label.textContent = tab.title || tab.url;
+    const x = document.createElement('button');
+    x.className = 'tab-close'; x.textContent = '×'; x.title = 'Close tab (Alt+W)';
+    x.addEventListener('click', (e) => { e.stopPropagation(); closeTab(tab); });
+    el.addEventListener('mousedown', (e) => { if (e.button === 0 && e.target !== x) switchTab(tab); });
+    el.addEventListener('auxclick', (e) => { if (e.button === 1) { e.preventDefault(); closeTab(tab); } });
+    el.append(label, x);
+    tabsEl.appendChild(el);
+  }
+  const plus = document.createElement('button');
+  plus.id = 'newtab'; plus.textContent = '+'; plus.title = 'New tab (Alt+T)';
+  plus.addEventListener('click', () => { openTab('about:home'); addr.focus(); addr.select(); });
+  tabsEl.appendChild(plus);
+}
+
+// ------------------------------------------------------------------ persistence
+
+// Global browsing history and the open tabs are kept in localStorage; the host
+// browser's own history is never touched.
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* storage unavailable */ } },
+};
+let browsingHistory = store.get('rwb.history', []);
+
+function recordVisit(url, title) {
+  if (/^(about:(blank|history)|view-source:)/.test(url)) return;
+  const last = browsingHistory[browsingHistory.length - 1];
+  if (last && last.url === url) { last.title = title; last.t = Date.now(); }
+  else browsingHistory.push({ url, title, t: Date.now() });
+  if (browsingHistory.length > 2000) browsingHistory = browsingHistory.slice(-2000);
+  store.set('rwb.history', browsingHistory);
+}
+
+let sessionTimer = 0;
+function saveSession() {
+  clearTimeout(sessionTimer);
+  sessionTimer = setTimeout(() => {
+    if (T) T.scroll = view.scrollTop;
+    store.set('rwb.session', {
+      active: tabs.indexOf(T),
+      tabs: tabs.map((t) => ({ hist: t.hist.list.map((e, i) => ({ url: e.url, title: e.title || '', scroll: i === t.hist.idx ? t.scroll : e.scroll || 0 })), idx: t.hist.idx, title: t.title })),
+    });
+  }, 200);
+}
+window.addEventListener('beforeunload', () => { clearTimeout(sessionTimer); sessionTimer = 0; if (T) T.scroll = view.scrollTop; saveSessionNow(); });
+function saveSessionNow() {
+  store.set('rwb.session', {
+    active: tabs.indexOf(T),
+    tabs: tabs.map((t) => ({ hist: t.hist.list.map((e, i) => ({ url: e.url, title: e.title || '', scroll: i === t.hist.idx ? t.scroll : e.scroll || 0 })), idx: t.hist.idx, title: t.title })),
+  });
+}
+
+function historyPage(query) {
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const params = new URLSearchParams(query || '');
+  if (params.has('clear')) { browsingHistory = []; store.set('rwb.history', []); }
+  const q = (params.get('q') || '').toLowerCase();
+  const items = browsingHistory.slice().reverse().filter((h) => !q || h.url.toLowerCase().includes(q) || (h.title || '').toLowerCase().includes(q));
+  let html = '', day = '';
+  for (const h of items.slice(0, 1000)) {
+    const d = new Date(h.t);
+    const label = d.toLocaleDateString(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+    if (label !== day) { html += `${day ? '</ul>' : ''}<h2>${esc(label)}</h2><ul>`; day = label; }
+    const time = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+    html += `<li><span class="time">${esc(time)}</span><a href="${esc(h.url)}">${esc(h.title || h.url)}</a><span class="url">${esc(h.url)}</span></li>`;
+  }
+  if (day) html += '</ul>';
+  if (!items.length) html = `<p class="empty">${q ? 'No matching pages.' : 'Pages you visit will appear here.'}</p>`;
+  return `<!DOCTYPE html><html><head><meta name="color-scheme" content="light dark"><title>History</title><style>
+body{font:15px/1.5 system-ui,sans-serif;margin:0;color:#222;background:#fbfaf7}
+.wrap{max-width:820px;margin:0 auto;padding:28px 24px 60px}
+h1{font-weight:600;margin:0 0 16px} h2{font-size:13px;text-transform:uppercase;letter-spacing:1px;color:#888;margin:28px 0 6px;border-bottom:1px solid #e4e1da;padding-bottom:6px}
+form{display:flex;gap:8px} input[type=text]{flex:1;padding:7px 10px;border:1px solid #ccc;border-radius:6px;font-size:15px}
+input[type=submit]{padding:7px 14px;border:0;border-radius:6px;background:#c2410c;color:#fff}
+ul{list-style:none;padding:0;margin:0} li{display:flex;gap:12px;padding:5px 0;border-bottom:1px solid #f0ede6;white-space:nowrap;overflow:hidden}
+.time{color:#999;width:76px;flex:none;font-variant-numeric:tabular-nums} a{color:#1d4ed8;text-decoration:none;overflow:hidden} .url{color:#999;overflow:hidden;font-size:13px;padding-top:1px}
+.top{display:flex;justify-content:space-between;align-items:baseline} .top a{font-size:14px;color:#b91c1c}
+.empty{color:#888}
+@media (prefers-color-scheme: dark){body{background:#161514;color:#e7e5e1} h2{border-color:#34312c} li{border-color:#2a2825} a{color:#8ab4f8} input[type=text]{background:#1f1e1c;color:#eee;border-color:#444}}
+</style></head><body><div class="wrap"><div class="top"><h1>History</h1><a href="about:history?clear=1">Clear browsing history</a></div>
+<form action="about:history" method="get"><input type="text" name="q" value="${esc(params.get('q') || '')}" placeholder="Search history"><input type="submit" value="Search"></form>
+${html}</div></body></html>`;
+}
+
+function tabsPage() {
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  return `<!DOCTYPE html><title>Tabs</title><ul>${tabs.map((t) => `<li><a href="${esc(t.url)}">${esc(t.title)}</a></li>`).join('')}</ul>`;
+}
+
 // ------------------------------------------------------------------ navigation
 
-async function navigate(url, { method = 'GET', body = null, ctype = '', push = true, scroll = 0 } = {}) {
+// Navigation follows what real browsers do to avoid a flash of unstyled
+// content: the previous page stays on screen ("paint holding") until the new
+// document's render-blocking stylesheets have arrived, with a time limit so a
+// slow stylesheet cannot hold the page forever. Images load afterwards.
+const HOLD_LIMIT_MS = 3000;
+const FONT_BLOCK_MS = 1000; // like font-display: auto, wait briefly before first paint
+
+function setLoadingUI(on) {
+  document.body.classList.toggle('loading', on);
+  $('reload').textContent = on ? '✕' : '↻';
+  $('reload').title = on ? 'Stop loading (Esc)' : 'Reload (F5)';
+}
+
+function setLoading(tab, on) {
+  tab.loading = on;
+  if (tab === T) setLoadingUI(on);
+  renderTabs();
+}
+
+function setStatus(tab, msg) {
+  tab.status = msg || '';
+  if (tab === T) status(msg);
+}
+
+function releaseHold(tab) {
+  if (!tab.holding) return;
+  tab.holding = false;
+  if (tab !== T) { tab.scroll = tab.pendingScroll || 0; return; }
+  view.style.cursor = 'default';
+  relayout();
+  view.scrollTop = tab.pendingScroll || 0;
+  view.scrollLeft = 0;
+  const frag = !tab.pendingScroll && call('url_parse', tab.url) === 0 ? outJSON().fragment : '';
+  if (frag) scrollToFragment(frag);
+  draw();
+}
+
+function stopLoading(tab = T) {
+  tab.loadId++;
+  releaseHold(tab);
+  setLoading(tab, false);
+  setStatus(tab, 'Stopped');
+}
+
+async function navigate(url, { tab = T, method = 'GET', body = null, ctype = '', push = true, scroll = 0 } = {}) {
   url = normalizeInput(url);
   const viewSource = url.startsWith('view-source:');
   const target = viewSource ? url.slice(12) : url;
   // same-document fragment navigation
-  if (method === 'GET' && !viewSource && state.url && call('url_parse', target) === 0) {
+  if (method === 'GET' && !viewSource && tab.url && tab.loaded && !tab.holding && call('url_parse', target) === 0) {
     const t = outJSON();
-    call('url_parse', state.url);
+    call('url_parse', tab.url);
     const cur = outJSON();
-    if (t.fragment && t.nofrag === cur.nofrag && state.loaded) {
-      if (push) pushHistory(t.href);
-      else replaceHistory(t.href);
-      state.url = t.href; addr.value = t.href;
-      scrollToFragment(t.fragment);
+    if (t.fragment && t.nofrag === cur.nofrag) {
+      if (push) pushHistory(tab, t.href, tab.title);
+      tab.url = t.href;
+      if (tab === T) { addr.value = t.href; scrollToFragment(t.fragment); }
       return;
     }
   }
-  const id = ++state.loadId;
-  closeOverlay();
-  status('Loading ' + target + ' …');
-  addr.value = url;
+  if (tab.holding) releaseHold(tab);
+  const id = ++tab.loadId;
+  if (tab === T) { closeOverlay(); hideMenu(); addr.value = url; }
+  setLoading(tab, true);
+  setStatus(tab, 'Loading ' + target + ' …');
   let res;
   try {
-    res = await fetchFollow(target, method, body ? enc.encode(body) : null, ctype, false);
+    res = await fetchFollow(target, method, body ? enc.encode(body) : null, ctype, true);
   } catch (e) {
-    if (id !== state.loadId) return;
+    if (id !== tab.loadId) return;
     const msg = String(e && e.message || e);
     const hint = /Failed to fetch|NetworkError|CORS/i.test(msg)
       ? (state.relay ? 'The server could not be reached.' : 'The page\'s server does not allow cross-origin requests from this page (CORS). Run the bundled relay server to browse arbitrary http:// sites.')
       : '';
-    call('set_body', enc.encode(errorPage(target, msg, hint)), 'text/html; charset=utf-8');
-    res = { status: 0, finalUrl: target };
+    res = { status: 0, finalUrl: target, bytes: enc.encode(errorPage(target, msg, hint)), contentType: 'text/html; charset=utf-8' };
   }
-  if (id !== state.loadId) return;
-  let finalUrl = res.finalUrl || target;
-  if (viewSource) {
-    W.take_body();
-    call('set_body', outBytes(), 'text/plain; charset=utf-8');
+  if (id !== tab.loadId) return;
+  const finalUrl = res.finalUrl || target;
+  // Commit: the engine now holds the new document, but keep painting the old
+  // frame until its stylesheets are in.
+  tab.holding = true;
+  tab.pendingScroll = scroll;
+  tab.loaded = false;
+  const doc = withTab(tab, () => {
+    call('set_body', res.bytes, viewSource ? 'text/plain; charset=utf-8' : (res.contentType || ''));
+    call('load_document', viewSource ? 'view-source:' + finalUrl : finalUrl);
+    return outJSON();
+  });
+  tab.url = viewSource ? url : finalUrl;
+  tab.title = doc.title || tab.url;
+  if (push) pushHistory(tab, tab.url, tab.title);
+  else replaceHistory(tab, tab.url, tab.title, scroll);
+  if (tab === T) {
+    addr.value = tab.url;
+    document.title = tab.title + ' — RustWasm Browser';
   }
-  state.loaded = false;
-  call('load_document', viewSource ? 'view-source:' + finalUrl : finalUrl);
-  const doc = outJSON();
-  state.url = viewSource ? url : finalUrl;
-  addr.value = state.url;
-  document.title = doc.title + ' — RustWasm Browser';
-  if (push) pushHistory(state.url);
-  else replaceHistory(state.url, scroll);
-  state.images.clear();
-  clearSelection();
-  relayout(true);
-  view.scrollTop = scroll; view.scrollLeft = 0;
-  state.loaded = true;
-  await loadResources(doc.resources, id);
-  if (id !== state.loadId) return;
-  const frag = call('url_parse', state.url) === 0 ? outJSON().fragment : '';
-  if (frag && !scroll) scrollToFragment(frag);
-  status(res.status && res.status >= 400 ? `HTTP ${res.status}` : 'Done');
+  recordVisit(tab.url, tab.title);
+  renderTabs();
+  saveSession();
+  freeImages(tab);
+  if (tab === T) clearSelection();
+  tab.loaded = true;
+  const { cssDone, allDone } = loadResources(tab, doc.resources, id);
+  const limit = new Promise((r) => setTimeout(r, HOLD_LIMIT_MS));
+  const t0 = performance.now();
+  await Promise.race([cssDone, limit]);
+  if (id !== tab.loadId) return;
+  // fonts declared by the stylesheets: hold a little longer for them
+  const fontsDone = loadFonts(tab, id);
+  const left = Math.min(FONT_BLOCK_MS, Math.max(0, HOLD_LIMIT_MS - (performance.now() - t0)));
+  await Promise.race([fontsDone, new Promise((r) => setTimeout(r, left))]);
+  if (id !== tab.loadId) return;
+  releaseHold(tab);
+  setStatus(tab, 'Loading images…');
+  await allDone;
+  if (id !== tab.loadId) return;
+  setLoading(tab, false);
+  setStatus(tab, res.status && res.status >= 400 ? `HTTP ${res.status}` : 'Done');
+}
+
+// Web fonts (@font-face): the engine reports the rules with resolved URLs,
+// the host loads them with the FontFace API so canvas text can use them.
+function pickFontSource(srcs) {
+  const ok = (fmt, url) => {
+    if (fmt) return /woff2|woff|truetype|opentype|ttf|otf/.test(fmt) && !/embedded|svg/.test(fmt);
+    return !/\.(eot|svg)(\?|#|$)/i.test(url);
+  };
+  return srcs.find(([u, f]) => ok(f, u));
+}
+
+function loadFonts(tab, id) {
+  const faces = withTab(tab, () => { W.font_faces(); return outJSON(); });
+  return Promise.all(faces.map(async (f) => {
+    const src = pickFontSource(f.src);
+    if (!src) return;
+    try {
+      const info = call('url_parse', src[0]) === 0 ? outJSON() : null;
+      let source;
+      if (info && (info.scheme === 'data' || useRelay(info))) {
+        const res = await fetchFollow(src[0], 'GET', null, '', true);
+        if (res.status >= 400) return;
+        source = res.bytes;
+      } else {
+        source = `url(${JSON.stringify(src[0])})`;
+      }
+      const desc = {};
+      if (f.weight) desc.weight = f.weight;
+      if (f.style) desc.style = f.style;
+      const face = new FontFace(f.family, source, desc);
+      await face.load();
+      if (id !== tab.loadId) return;
+      document.fonts.add(face);
+      tab.fonts.push(face);
+      fontsChanged(tab);
+    } catch (e) { /* unsupported or failed font: fall back */ }
+  }));
+}
+
+let fontTimer = 0;
+function fontsChanged(tab) {
+  clearTimeout(fontTimer);
+  fontTimer = setTimeout(() => {
+    measureFont = '';
+    withTab(tab, () => W.fonts_changed());
+    scheduleRelayout(tab);
+  }, 30);
+}
+
+// Release everything that holds image or font memory for a tab's document.
+function freeImages(tab) {
+  for (const f of tab.fonts) document.fonts.delete(f);
+  tab.fonts = [];
+  for (const d of tab.images.values()) {
+    if (d && d.frames) for (const f of d.frames) f.bitmap.close();
+    else if (d && typeof d.close === 'function') d.close();
+    if (d && d.parentNode) d.remove();
+  }
+  tab.images.clear();
+  tab.animated.clear();
+  tab.patterns = new WeakMap();
+}
+
+function loadResources(tab, list, id) {
+  const loadCss = async (r) => {
+    try {
+      const res = await fetchFollow(r.url, 'GET', null, '', true);
+      if (id !== tab.loadId) return;
+      if (res.status >= 400) return;
+      const more = withTab(tab, () => { call('add_stylesheet', r.id, res.bytes, res.contentType || 'text/css'); return outJSON(); });
+      scheduleRelayout(tab);
+      await Promise.all(more.map((m) => loadCss(m)));
+    } catch (e) { console.warn('css', r.url, e); }
+  };
+  const cssDone = Promise.all(list.filter((r) => r.kind === 'css').map(loadCss));
+  const imgTasks = list.filter((r) => r.kind === 'img').map((r) => loadImage(tab, r.url, id));
+  const allDone = (async () => {
+    await cssDone;
+    if (id !== tab.loadId) return;
+    // background images referenced from stylesheets
+    const bg = withTab(tab, () => { W.pending_images(); return outJSON(); });
+    const bgTasks = bg.map((u) => loadImage(tab, u, id));
+    scheduleRelayout(tab);
+    await Promise.all(imgTasks.concat(bgTasks));
+    await loadFonts(tab, id); // any fonts still pending
+  })();
+  return { cssDone, allDone };
 }
 
 function normalizeInput(s) {
@@ -234,70 +560,39 @@ function normalizeInput(s) {
   return 'http://' + s;
 }
 
-// Session history lives in the host page's history (pushState + #url), so the
-// host browser's own back/forward buttons, keys and gestures work. If the
-// History API is unavailable (e.g. a sandboxed frame) an internal list is used.
-function histEntry(url, scroll = 0) { return { rwb: 1, url, idx: state.hist.idx, scroll }; }
-function hashFor(url) { return '#' + encodeURIComponent(url).replace(/%3A/g, ':').replace(/%2F/g, '/'); }
+// ------------------------------------------------------------------ session history (per tab)
 
-function saveScroll() {
-  const h = state.hist;
-  if (h.list[h.idx]) h.list[h.idx].scroll = view.scrollTop;
-  if (!h.native) return;
-  try {
-    const cur = history.state;
-    if (cur && cur.rwb) history.replaceState({ ...cur, scroll: view.scrollTop }, '', location.href);
-  } catch (e) { /* ignore */ }
+function pushHistory(tab, url, title) {
+  const h = tab.hist;
+  if (h.list[h.idx]) h.list[h.idx].scroll = tab === T ? view.scrollTop : tab.scroll;
+  h.list.length = h.idx + 1;
+  h.list.push({ url, title, scroll: 0 });
+  h.idx = h.list.length - 1;
+  if (h.list.length > 100) { h.list.shift(); h.idx--; }
+  if (tab === T) updateNav();
 }
 
-function pushHistory(url) {
-  saveScroll();
-  const h = state.hist;
-  h.idx += 1; h.max = h.idx;
-  h.list.length = h.idx; h.list.push({ url, scroll: 0 });
-  if (h.native) {
-    try { history.pushState(histEntry(url), '', hashFor(url)); } catch (e) { h.native = false; }
-  }
-  updateNav();
-}
-
-function replaceHistory(url, scroll = 0) {
-  const h = state.hist;
-  h.list[h.idx] = { url, scroll };
-  if (h.native) {
-    try { history.replaceState(histEntry(url, scroll), '', hashFor(url)); } catch (e) { h.native = false; }
-  }
-  updateNav();
+function replaceHistory(tab, url, title, scroll = 0) {
+  const h = tab.hist;
+  if (h.idx < 0) { h.list = [{ url, title, scroll }]; h.idx = 0; }
+  else h.list[h.idx] = { url, title, scroll };
+  if (tab === T) updateNav();
 }
 
 function updateNav() {
-  $('back').disabled = state.hist.idx <= 0;
-  $('fwd').disabled = state.hist.idx >= state.hist.max;
+  $('back').disabled = !T || T.hist.idx <= 0;
+  $('fwd').disabled = !T || T.hist.idx >= T.hist.list.length - 1;
 }
 
 function go(delta) {
-  const h = state.hist;
+  const h = T.hist;
   const i = h.idx + delta;
-  if (i < 0 || i > h.max) return;
-  saveScroll();
-  if (h.native) { history.go(delta); return; }
+  if (i < 0 || i >= h.list.length) return;
+  if (h.list[h.idx]) h.list[h.idx].scroll = view.scrollTop;
   h.idx = i;
   updateNav();
   navigate(h.list[i].url, { push: false, scroll: h.list[i].scroll });
 }
-
-window.addEventListener('popstate', (e) => {
-  const st = e.state;
-  if (st && st.rwb) {
-    state.hist.idx = st.idx;
-    if (st.idx > state.hist.max) state.hist.max = st.idx;
-    updateNav();
-    navigate(st.url, { push: false, scroll: st.scroll || 0 });
-  } else if (location.hash.length > 1) {
-    // the user edited the #url in the host address bar
-    navigate(decodeURIComponent(location.hash.slice(1)));
-  }
-});
 
 function scrollToFragment(frag) {
   const y = call('anchor_y', frag);
@@ -313,72 +608,155 @@ function errorPage(url, msg, hint) {
 
 // ------------------------------------------------------------------ sub-resources
 
-async function loadResources(list, id) {
-  const tasks = [];
-  const loadCss = async (r) => {
-    try {
-      const res = await fetchFollow(r.url, 'GET', null, '', true);
-      if (id !== state.loadId) return;
-      if (res.status >= 400) return;
-      call('add_stylesheet', r.id, res.bytes, res.contentType || 'text/css');
-      const more = outJSON();
-      scheduleRelayout();
-      await Promise.all(more.map((m) => loadCss(m)));
-    } catch (e) { console.warn('css', r.url, e); }
-  };
-  const cssTasks = list.filter((r) => r.kind === 'css').map(loadCss);
-  const imgTasks = list.filter((r) => r.kind === 'img').map((r) => loadImage(r.url, id));
-  await Promise.all(cssTasks);
-  if (id !== state.loadId) return;
-  // background images referenced from stylesheets
-  W.pending_images();
-  const bgTasks = outJSON().map((u) => loadImage(u, id));
-  scheduleRelayout();
-  await Promise.all(imgTasks.concat(bgTasks));
+// Identify an image from its first bytes (servers often mislabel images).
+function sniffImageType(b) {
+  const at = (i, ...v) => v.every((x, k) => b[i + k] === x);
+  if (at(0, 0x89, 0x50, 0x4e, 0x47)) return 'image/png';
+  if (at(0, 0x47, 0x49, 0x46, 0x38)) return 'image/gif';
+  if (at(0, 0xff, 0xd8, 0xff)) return 'image/jpeg';
+  if (at(0, 0x52, 0x49, 0x46, 0x46) && at(8, 0x57, 0x45, 0x42, 0x50)) return 'image/webp';
+  if (at(4, 0x66, 0x74, 0x79, 0x70) && (at(8, 0x61, 0x76, 0x69, 0x66) || at(8, 0x61, 0x76, 0x69, 0x73))) return 'image/avif';
+  if (at(0, 0x42, 0x4d)) return 'image/bmp';
+  if (at(0, 0x00, 0x00, 0x01, 0x00)) return 'image/x-icon';
+  const head = new TextDecoder().decode(b.subarray(0, 512)).trimStart().toLowerCase();
+  if (head.startsWith('<svg') || (head.startsWith('<?xml') || head.startsWith('<!--') || head.startsWith('<!doctype svg')) && head.includes('<svg')) return 'image/svg+xml';
+  return '';
 }
 
-async function loadImage(url, id) {
+// Animated GIF = more than one image descriptor (0x2C) after the header.
+function gifFrameCount(b) {
+  let n = 0;
+  for (let i = 13; i < b.length - 9 && n < 2; i++) {
+    if (b[i] === 0x21 && b[i + 1] === 0xf9 && b[i + 2] === 0x04 && b[i + 7] === 0x00 && b[i + 8] === 0x2c) n++;
+  }
+  return n;
+}
+
+// SVGs with a viewBox but no width/height have only an aspect ratio.
+function svgRatio(text) {
+  const m = /<svg\b[^>]*>/i.exec(text);
+  if (!m) return null;
+  const tag = m[0];
+  const has = (a) => new RegExp('\\s' + a + '\\s*=\\s*["\']?\\s*[\\d.]+(px)?\\s*["\'\\s/>]', 'i').test(tag);
+  if (has('width') && has('height')) return null;
+  const vb = /viewBox\s*=\s*["']\s*[-\d.e]+[\s,]+[-\d.e]+[\s,]+([\d.e]+)[\s,]+([\d.e]+)/i.exec(tag);
+  return vb ? [parseFloat(vb[1]), parseFloat(vb[2])] : [300, 150];
+}
+
+// Animated images are kept in a hidden part of the document so the host
+// browser keeps advancing their frames; the canvas repaints while they show.
+const imgHolder = document.createElement('div');
+imgHolder.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;overflow:hidden;opacity:0.01;pointer-events:none;z-index:-1';
+document.body.appendChild(imgHolder);
+
+async function loadImage(tab, url, id) {
   try {
-    let img;
     const info = call('url_parse', url) === 0 ? outJSON() : null;
+    let src = url, type = '', bytes = null;
     if (info && (info.scheme === 'data' || useRelay(info))) {
       const res = await fetchFollow(url, 'GET', null, '', true);
       if (res.status >= 400) throw new Error('HTTP ' + res.status);
-      img = await createImageBitmap(new Blob([res.bytes], { type: res.contentType || '' }));
-    } else {
-      img = new Image();
-      img.src = url;
-      await img.decode();
+      bytes = res.bytes;
+      type = (res.contentType || '').split(';')[0].trim().toLowerCase();
+      const sniffed = sniffImageType(bytes);
+      if (sniffed && (!type.startsWith('image/') || type !== sniffed)) type = sniffed;
+      src = URL.createObjectURL(new Blob([bytes], { type: type || 'application/octet-stream' }));
     }
-    if (id !== state.loadId) return;
-    state.images.set(url, img);
-    call('image_state', url, img.width, img.height, 1);
+    const img = new Image();
+    img.decoding = 'async';
+    img.src = src;
+    try { await img.decode(); }
+    finally { if (src !== url) URL.revokeObjectURL(src); }
+    if (id !== tab.loadId) return;
+    let w = img.naturalWidth, h = img.naturalHeight, mode = 1;
+    const isSvg = type === 'image/svg+xml' || /\.svg(\?|#|$)/i.test(url) || url.startsWith('data:image/svg');
+    if (isSvg && bytes) {
+      const r = svgRatio(new TextDecoder().decode(bytes.subarray(0, 4096)));
+      if (r) { [w, h] = r; mode = 2; }
+    }
+    if (!w || !h) { w = w || 300; h = h || 150; if (isSvg) mode = 2; }
+    let drawable = img;
+    const isGif = type === 'image/gif' || /\.gif(\?|#|$)/i.test(url);
+    if (isGif && bytes && gifFrameCount(bytes) > 1) {
+      const anim = await decodeAnimation(bytes, 'image/gif');
+      if (id !== tab.loadId) return;
+      if (anim) { drawable = anim; tab.animated.add(url); }
+    } else if (isGif && !bytes) {
+      // cross-origin GIF without bytes: let the host animate it in the DOM
+      imgHolder.appendChild(img);
+      tab.animated.add(url);
+    }
+    tab.images.set(url, drawable);
+    withTab(tab, () => call('image_state', url, w, h, mode));
   } catch (e) {
-    if (id !== state.loadId) return;
-    call('image_state', url, 0, 0, 0);
+    if (id !== tab.loadId) return;
+    withTab(tab, () => call('image_state', url, 0, 0, 0));
   }
-  scheduleRelayout();
+  scheduleRelayout(tab);
+}
+
+// Decode every frame of an animated image with WebCodecs' ImageDecoder.
+// Returns { frames: [{ bitmap, end }], total } or null if unsupported.
+async function decodeAnimation(bytes, type) {
+  if (typeof ImageDecoder === 'undefined') return null;
+  try {
+    const dec = new ImageDecoder({ data: bytes, type });
+    await dec.tracks.ready;
+    const count = Math.min(dec.tracks.selectedTrack.frameCount, 400);
+    const frames = [];
+    let t = 0;
+    for (let i = 0; i < count; i++) {
+      const { image } = await dec.decode({ frameIndex: i });
+      const ms = Math.max(20, (image.duration || 100000) / 1000); // GIF delays under 20ms are clamped by browsers
+      const bitmap = await createImageBitmap(image);
+      image.close();
+      t += ms;
+      frames.push({ bitmap, end: t });
+    }
+    dec.close();
+    return frames.length > 1 ? { frames, total: t, start: performance.now() } : null;
+  } catch (e) { return null; }
+}
+
+// What to draw for an image URL right now (current frame for animations).
+function drawableFor(url) {
+  const d = T.images.get(url);
+  if (!d || !d.frames) return d;
+  const t = (performance.now() - d.start) % d.total;
+  for (const f of d.frames) if (t < f.end) return f.bitmap;
+  return d.frames[d.frames.length - 1].bitmap;
+}
+
+// Repaint ~12 times a second while an animated image is on screen.
+let animTimer = 0;
+function animateIfNeeded(visible) {
+  if (visible && !animTimer) animTimer = setInterval(() => draw(), 50);
+  if (!visible && animTimer) { clearInterval(animTimer); animTimer = 0; }
 }
 
 // ------------------------------------------------------------------ layout + paint
 
-function scheduleRelayout() {
+function scheduleRelayout(tab = T) {
+  if (tab !== T) return; // background tabs lay out when they are shown
   clearTimeout(state.relayoutTimer);
   state.relayoutTimer = setTimeout(() => relayout(false), 60);
 }
 
 function relayout() {
+  if (!T || T.holding) return; // keep the previous page on screen
   const w = view.clientWidth, h = view.clientHeight;
   const t0 = performance.now();
   W.layout(w, h);
   sel.runs = null;
   W.doc_info();
   const info = outJSON();
-  state.docHeight = info.height; state.docWidth = info.width; state.bg = info.bg;
+  T.docHeight = info.height; T.docWidth = info.width; T.bg = info.bg;
   spacer.style.height = Math.max(info.height, h) + 'px';
   spacer.style.width = Math.max(info.width, w) + 'px';
-  state.lastLayoutMs = performance.now() - t0;
-  $('perf').textContent = `layout ${state.lastLayoutMs.toFixed(0)} ms`;
+  T.lastLayoutMs = performance.now() - t0;
+  W.pending_images();
+  for (const u of outJSON()) loadImage(T, u, T.loadId);
+  $('perf').textContent = `layout ${T.lastLayoutMs.toFixed(0)} ms`;
   draw();
 }
 
@@ -392,6 +770,7 @@ function draw() {
 function fontSize(font) { const m = /([\d.]+)px/.exec(font); return m ? parseFloat(m[1]) : 16; }
 
 function paint() {
+  if (!T || T.holding) return;
   const dpr = window.devicePixelRatio || 1;
   const w = view.clientWidth, h = view.clientHeight;
   if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
@@ -401,12 +780,13 @@ function paint() {
   const sx = view.scrollLeft, sy = view.scrollTop;
   canvas.style.transform = `translate(${sx}px, 0)`;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = state.bg; ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = T.bg; ctx.fillRect(0, 0, w, h);
   ctx.translate(-sx, -sy);
   W.display_list(sy, sy + h);
   const dl = outJSON();
   ctx.textBaseline = 'alphabetic';
   let clipDepth = 0;
+  let animVisible = false;
   for (const c of dl) {
     switch (c[0]) {
       case 'r': {
@@ -431,21 +811,34 @@ function paint() {
         break;
       }
       case 'i': {
-        const img = state.images.get(c[5]);
+        const img = drawableFor(c[5]);
         if (img && c[3] > 0 && c[4] > 0) ctx.drawImage(img, c[1], c[2], c[3], c[4]);
+        if (T.animated.has(c[5])) animVisible = true;
         break;
       }
       case 'g': {
         const [, x, y, bw, bh, url, ox, oy, tw, th, rx, ry] = c;
-        const img = state.images.get(url);
+        const img = drawableFor(url);
         if (!img || tw <= 0 || th <= 0) break;
-        ctx.save(); ctx.beginPath(); ctx.rect(x, y, bw, bh); ctx.clip();
-        const x0 = rx ? ox - Math.ceil((ox - x) / tw) * tw : ox;
-        const y0 = ry ? oy - Math.ceil((oy - y) / th) * th : oy;
-        const x1 = rx ? x + bw : ox + 1, y1 = ry ? y + bh : oy + 1;
-        let n = 0;
-        for (let yy = y0; yy < y1 && n < 4000; yy += th) for (let xx = x0; xx < x1 && n < 4000; xx += tw, n++) ctx.drawImage(img, xx, yy, tw, th);
-        ctx.restore();
+        if (T.animated.has(url)) animVisible = true;
+        // visible part of the background area, further limited for repeat-x / repeat-y
+        let x0 = Math.max(x, sx), y0 = Math.max(y, sy), x1 = Math.min(x + bw, sx + w), y1 = Math.min(y + bh, sy + h);
+        if (!rx) { x0 = Math.max(x0, ox); x1 = Math.min(x1, ox + tw); }
+        if (!ry) { y0 = Math.max(y0, oy); y1 = Math.min(y1, oy + th); }
+        if (x1 <= x0 || y1 <= y0) break;
+        if (!rx && !ry) {
+          ctx.save(); ctx.beginPath(); ctx.rect(x0, y0, x1 - x0, y1 - y0); ctx.clip();
+          ctx.drawImage(img, ox, oy, tw, th);
+          ctx.restore();
+          break;
+        }
+        // one pattern fill instead of drawing every tile
+        let pat = T.patterns.get(img);
+        if (!pat) { pat = ctx.createPattern(img, 'repeat'); T.patterns.set(img, pat); }
+        const iw = img.naturalWidth || img.width, ih = img.naturalHeight || img.height;
+        pat.setTransform(new DOMMatrix().translateSelf(ox, oy).scaleSelf(tw / iw, th / ih));
+        ctx.fillStyle = pat;
+        ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
         break;
       }
       case 'c': ctx.save(); ctx.beginPath(); ctx.rect(c[1], c[2], c[3], c[4]); ctx.clip(); clipDepth++; break;
@@ -454,6 +847,7 @@ function paint() {
   }
   while (clipDepth-- > 0) ctx.restore();
   paintSelection(sy, sy + h);
+  animateIfNeeded(animVisible);
   if (state.overlay) positionOverlay();
 }
 
@@ -504,7 +898,7 @@ function drawBorder(x, y, w, h, wd, cols, styles, radius) {
     ctx.beginPath(); ctx.moveTo(...p[0]); ctx.lineTo(...p[1]); ctx.lineTo(...p[2]); ctx.lineTo(...p[3]); ctx.closePath(); ctx.fill();
     if (st === 'double' && width >= 3) {
       // carve out the middle third
-      ctx.fillStyle = state.bg;
+      ctx.fillStyle = T.bg;
       const k = width / 3;
       if (i === 0) ctx.fillRect(x + l / 3, y + k, w - (l + r) / 3, k);
       if (i === 2) ctx.fillRect(x + l / 3, y + h - 2 * k, w - (l + r) / 3, k);
@@ -627,6 +1021,8 @@ function paintSelection(y0, y1) {
   }
 }
 
+function clearSelectionSilently() { sel.anchor = sel.focus = null; sel.runs = null; sel.dragging = false; }
+
 function clearSelection() { if (sel.anchor) { sel.anchor = sel.focus = null; draw(); } }
 
 function selectAll() {
@@ -672,7 +1068,7 @@ async function copyText(t) {
 // ------------------------------------------------------------------ mouse
 
 view.addEventListener('mousedown', (ev) => {
-  if (!W || ev.button !== 0 || !isPage(ev.target)) return;
+  if (!W || !T || T.holding || ev.button !== 0 || !isPage(ev.target)) return;
   hideMenu();
   if (state.overlay) state.overlay.el.blur();
   if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
@@ -730,6 +1126,7 @@ function scheduleHoverRestyle() {
 }
 
 view.addEventListener('mousemove', (ev) => {
+  if (!T || T.holding) { view.style.cursor = 'progress'; return; }
   if (!W || sel.dragging) return;
   const [x, y] = docPoint(ev);
   W.hit_test(x, y);
@@ -741,18 +1138,18 @@ view.addEventListener('mousemove', (ev) => {
   view.style.cursor = cursor;
   status(hit.link || '');
   // :hover — only restyle when some rule depends on it and layout is cheap.
-  if (W.hover(x, y) && state.lastLayoutMs < 80) scheduleHoverRestyle();
+  if (W.hover(x, y) && T.lastLayoutMs < 80) scheduleHoverRestyle();
 });
 
 view.addEventListener('mouseleave', () => {
   if (!W) return;
-  if (W.hover(-1e9, -1e9) && state.lastLayoutMs < 80) scheduleHoverRestyle();
+  if (T && W.hover(-1e9, -1e9) && T.lastLayoutMs < 80) scheduleHoverRestyle();
   status('');
 });
 
 function openLink(url, newTab) {
   if (/^javascript:/i.test(url)) { status('JavaScript is not supported'); return; }
-  if (newTab) { window.open(location.pathname + location.search + hashFor(url), '_blank'); return; }
+  if (newTab) { openTab(url, { activate: false }); return; }
   navigate(url);
 }
 
@@ -785,7 +1182,7 @@ document.addEventListener('mousedown', (e) => { if (!menu.contains(e.target)) hi
 window.addEventListener('blur', hideMenu);
 
 view.addEventListener('contextmenu', (ev) => {
-  if (!W || !isPage(ev.target)) return;
+  if (!W || !T || T.holding || !isPage(ev.target)) return;
   ev.preventDefault();
   const [x, y] = docPoint(ev);
   W.hit_test(x, y);
@@ -802,7 +1199,8 @@ view.addEventListener('contextmenu', (ev) => {
     ['Reload', () => $('reload').click()],
     '-',
     ['Select all', selectAll],
-    ['View page source', () => navigate('view-source:' + state.url)],
+    ['View page source', () => openTab('view-source:' + T.url)],
+    ['History', () => openTab('about:history')],
     ['Save page as…', savePage],
   );
   showMenu(items, ev.clientX, ev.clientY);
@@ -811,7 +1209,7 @@ view.addEventListener('contextmenu', (ev) => {
 function savePage() {
   W.page_source();
   const bytes = outBytes();
-  const name = (state.url.replace(/[?#].*$/, '').split('/').filter(Boolean).pop() || 'page').replace(/[^\w.-]+/g, '_');
+  const name = (T.url.replace(/[?#].*$/, '').split('/').filter(Boolean).pop() || 'page').replace(/[^\w.-]+/g, '_');
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([bytes], { type: 'text/html' }));
   a.download = /\.\w+$/.test(name) && !/^(about|view-source):/.test(name) ? name : name + '.html';
@@ -892,14 +1290,20 @@ view.addEventListener('scroll', () => { hideMenu(); draw(); });
 window.addEventListener('resize', () => { scheduleRelayout(); });
 $('back').onclick = () => go(-1);
 $('fwd').onclick = () => go(1);
-$('reload').onclick = () => navigate(state.url, { push: false, scroll: view.scrollTop });
+$('reload').onclick = () => (T.loading ? stopLoading() : navigate(T.url, { push: false, scroll: view.scrollTop }));
 $('home').onclick = () => navigate('about:home');
-$('nav').addEventListener('submit', (e) => { e.preventDefault(); navigate(addr.value); });
+$('nav').addEventListener('submit', (e) => { e.preventDefault(); navigate(addr.value); addr.blur(); });
+view.addEventListener('scroll', () => saveSession());
 window.addEventListener('keydown', (e) => {
   const inField = e.target === addr || (state.overlay && e.target === state.overlay.el);
-  if (e.key === 'Escape') hideMenu();
+  if (e.key === 'Escape') { hideMenu(); if (T.loading && !inField) stopLoading(); }
   if (inField) return;
   const mod = e.ctrlKey || e.metaKey;
+  if (e.altKey && /^[1-9]$/.test(e.key)) { e.preventDefault(); const t = e.key === '9' ? tabs[tabs.length - 1] : tabs[+e.key - 1]; if (t) switchTab(t); }
+  if (e.altKey && e.key.toLowerCase() === 't') { e.preventDefault(); openTab('about:home'); addr.focus(); addr.select(); }
+  if (e.altKey && e.key.toLowerCase() === 'w') { e.preventDefault(); closeTab(T); }
+  if (e.altKey && e.key.toLowerCase() === 'h') { e.preventDefault(); openTab('about:history'); }
+  if (e.ctrlKey && (e.key === 'PageDown' || e.key === 'PageUp')) { e.preventDefault(); const i = tabs.indexOf(T) + (e.key === 'PageDown' ? 1 : -1); switchTab(tabs[(i + tabs.length) % tabs.length]); }
   if (e.altKey && e.key === 'ArrowLeft') go(-1);
   if (e.altKey && e.key === 'ArrowRight') go(1);
   if (mod && e.key.toLowerCase() === 'a') { e.preventDefault(); selectAll(); }
@@ -934,11 +1338,28 @@ async function boot() {
   modeEl.title = state.relay
     ? 'Requests are serialised and parsed by the Rust engine (RFC 9112) with its own cookie jar (RFC 6265); the local relay only pipes bytes over TCP' + (state.relayTls ? ' or TLS.' : '.')
     : 'No relay detected. http(s) pages load through the host browser\'s fetch(), which only works for servers that send CORS headers. Run the relay to browse any http:// site.';
-  const restored = (() => { try { return history.state && history.state.rwb ? history.state : null; } catch (e) { return null; } })();
-  const start = restored ? restored.url : (location.hash.length > 1 ? decodeURIComponent(location.hash.slice(1)) : 'about:home');
-  if (restored) { state.hist.idx = state.hist.max = restored.idx; }
-  state.hist.list[state.hist.idx] = { url: start, scroll: 0 };
-  navigate(start, { push: false, scroll: restored ? restored.scroll : 0 });
+  // Restore the previous session's tabs (lazily: only the active one loads now).
+  const session = store.get('rwb.session', null);
+  if (session && session.tabs && session.tabs.length) {
+    for (const st of session.tabs) {
+      const e = st.hist[st.idx] || st.hist[st.hist.length - 1];
+      if (!e) continue;
+      const tab = newTab(e.url);
+      tab.hist = { list: st.hist.map((h) => ({ url: h.url, title: h.title, scroll: h.scroll || 0 })), idx: Math.min(st.idx, st.hist.length - 1) };
+      tab.title = st.title || e.title || e.url;
+      tab.needsLoad = true;
+      tab.scroll = e.scroll || 0;
+      tabs.push(tab);
+    }
+  }
+  // A #url on the page address opens that URL (without touching host history).
+  const deep = location.hash.length > 1 ? decodeURIComponent(location.hash.slice(1)) : '';
+  if (deep || !tabs.length) {
+    openTab(deep || 'about:home');
+  } else {
+    renderTabs();
+    switchTab(tabs[Math.max(0, Math.min(session.active, tabs.length - 1))]);
+  }
 }
 
 boot().catch((e) => { status('Failed to start: ' + e); console.error(e); });

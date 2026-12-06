@@ -6,9 +6,9 @@
 <meta name="color-scheme" content="light dark">
 <title>RustWasm Browser</title>
 <style>
-  :root { --chrome: #f1f0ee; --line: #d6d3ce; --ink: #22211f; --muted: #6f6b65; --accent: #c2410c; --field: #fff; --hover: #e3e1dd; --menu: #fff; --disabled: #b5b1aa; }
+  :root { --chrome: #f1f0ee; --line: #d6d3ce; --ink: #22211f; --muted: #6f6b65; --accent: #c2410c; --field: #fff; --hover: #e3e1dd; --menu: #fff; --disabled: #b5b1aa; --strip: #e4e2de; }
   @media (prefers-color-scheme: dark) {
-    :root { --chrome: #232220; --line: #3b3936; --ink: #ecebe8; --muted: #a29e97; --accent: #fb923c; --field: #171615; --hover: #34322f; --menu: #2b2a27; --disabled: #5d5a55; }
+    :root { --chrome: #232220; --line: #3b3936; --ink: #ecebe8; --muted: #a29e97; --accent: #fb923c; --field: #171615; --hover: #34322f; --menu: #2b2a27; --disabled: #5d5a55; --strip: #191817; }
   }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; font: 13px/1.3 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: var(--chrome); }
@@ -22,6 +22,22 @@
   #addr { flex: 1; height: 32px; border: 1px solid var(--line); border-radius: 8px; padding: 0 12px; font: 13px ui-monospace, "SF Mono", Menlo, Consolas, monospace; background: var(--field); color: var(--ink); outline: none; }
   #addr:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(194,65,12,.15); }
   #brand { font-weight: 650; letter-spacing: .02em; color: var(--accent); padding: 0 4px 0 2px; white-space: nowrap; }
+  #bar { position: relative; }
+  #tabs { display: flex; align-items: flex-end; gap: 2px; padding: 6px 8px 0; background: var(--strip); user-select: none; -webkit-user-select: none; overflow: hidden; min-height: 36px; }
+  .tab { display: flex; align-items: center; gap: 6px; min-width: 60px; max-width: 220px; flex: 0 1 220px; height: 30px; padding: 0 6px 0 12px; border-radius: 8px 8px 0 0; color: var(--muted); cursor: default; position: relative; }
+  .tab:hover { background: var(--hover); }
+  .tab.active { background: var(--chrome); color: var(--ink); }
+  .tab-title { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 12.5px; }
+  .tab.loading .tab-title::before { content: "◌ "; color: var(--accent); }
+  .tab-close { width: 20px; height: 20px; border: 0; border-radius: 50%; background: none; color: inherit; font-size: 15px; line-height: 1; cursor: pointer; padding: 0; flex: none; }
+  .tab-close:hover { background: var(--line); }
+  #newtab { width: 28px; height: 28px; margin: 0 0 1px 4px; border: 0; border-radius: 6px; background: none; color: var(--muted); font-size: 18px; cursor: pointer; flex: none; }
+  #newtab:hover { background: var(--hover); color: var(--ink); }
+  /* loading indicator: an indeterminate bar along the bottom of the toolbar */
+  #bar::after { content: ""; position: absolute; left: 0; bottom: -1px; height: 2px; width: 0; background: var(--accent); opacity: 0; }
+  body.loading #bar::after { opacity: 1; animation: rwb-progress 1.4s ease-in-out infinite; }
+  @keyframes rwb-progress { 0% { left: 0; width: 0; } 50% { left: 15%; width: 60%; } 100% { left: 100%; width: 0; } }
+  @media (prefers-reduced-motion: reduce) { body.loading #bar::after { animation: none; width: 100%; opacity: .6; } }
   #view { position: relative; flex: 1; overflow: auto; background: var(--field); user-select: none; -webkit-user-select: none; }
   #canvas { position: sticky; top: 0; left: 0; display: block; }
   #spacer { position: absolute; top: 0; left: 0; width: 1px; pointer-events: none; }
@@ -39,6 +55,7 @@
 </head>
 <body>
 <div id="app">
+  <div id="tabs" role="tablist"></div>
   <div id="bar">
     <span id="brand">◆ rwb</span>
     <button id="back" title="Back (Alt+←)" disabled>←</button>
@@ -115,7 +132,8 @@
 </table>
 
 <h2>Using it</h2>
-<p style="font: 15px/1.6 sans-serif">Drag to select text, double-click a word, triple-click a line, <code>Ctrl/⌘+A</code> to select all and <code>Ctrl/⌘+C</code> to copy. Right-click for a context menu (open links in new tabs, copy link addresses, view source, save the page). Your browser's own back and forward buttons work, and the page follows your system's light or dark setting.</p>
+<p style="font: 15px/1.6 sans-serif"><b>Tabs:</b> <code>Alt+T</code> new tab, <code>Alt+W</code> close, <code>Alt+1…9</code> or <code>Ctrl+PgUp/PgDn</code> to switch; middle-click a link to open it in a background tab. <b>History:</b> <code>Alt+H</code> or <a href="about:history">about:history</a>. Your tabs are restored when you come back.</p>
+<p style="font: 15px/1.6 sans-serif">Drag to select text, double-click a word, triple-click a line, <code>Ctrl/⌘+A</code> to select all and <code>Ctrl/⌘+C</code> to copy. Right-click for a context menu (open links in new tabs, copy link addresses, view source, save the page). The page follows your system's light or dark setting.</p>
 
 <h2>Networking</h2>
 <p class="note">A web page cannot open raw TCP sockets, so there are two modes (see the bottom-right corner).

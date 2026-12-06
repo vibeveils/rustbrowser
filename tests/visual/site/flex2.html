@@ -1,0 +1,28 @@
+<!DOCTYPE html><meta charset="utf-8"><title>Flex tests 2</title>
+<style>
+body{font:14px sans-serif;margin:10px} .c{border:2px solid #333;margin:0 0 10px;background:#eef} .c > *{background:#fca;border:1px solid #c60;padding:4px}
+h4{margin:6px 0 2px}
+</style>
+<h4>11 cards: column inside row, footer pushed down with margin-top:auto</h4>
+<div class="c" style="display:flex;gap:10px;align-items:stretch">
+ <div style="display:flex;flex-direction:column;flex:1"><b>Short card</b><span style="margin-top:auto;background:#cfc">footer</span></div>
+ <div style="display:flex;flex-direction:column;flex:1"><b>Tall card</b><span>line</span><span>line</span><span>line</span><span style="margin-top:auto;background:#cfc">footer</span></div>
+</div>
+<h4>12 flex-basis 50% / 25% / 25%</h4>
+<div class="c" style="display:flex"><div style="flex-basis:50%">50%</div><div style="flex-basis:25%">25%</div><div style="flex-basis:25%">25%</div></div>
+<h4>13 min-width:0 + nowrap ellipsis text in flex:1</h4>
+<div class="c" style="display:flex;width:400px"><div style="flex:1;min-width:0;white-space:nowrap;overflow:hidden">a very long unbreakable line of text that should be clipped by overflow hidden</div><div style="flex:none">fixed</div></div>
+<h4>14 image + text media object, align-items:center</h4>
+<div class="c" style="display:flex;align-items:center;gap:10px"><img src="img/sized.svg" style="width:48px;height:48px;flex-shrink:0;padding:0"><div>Media object text that sits vertically centred next to the image and wraps when it gets long enough to need more than one line in the container.</div></div>
+<h4>15 align-items: baseline</h4>
+<div class="c" style="display:flex;align-items:baseline;gap:8px"><span style="font-size:28px">Big</span><span>small</span><span style="font-size:18px;padding-top:12px">mid</span></div>
+<h4>16 wrap + justify center + row-gap</h4>
+<div class="c" style="display:flex;flex-wrap:wrap;justify-content:center;gap:12px 6px;width:420px"><span style="width:120px">a</span><span style="width:120px">b</span><span style="width:120px">c</span><span style="width:120px">d</span><span style="width:120px">e</span></div>
+<h4>17 order + align-self</h4>
+<div class="c" style="display:flex;height:70px;align-items:flex-start"><div style="order:3">first in source (order 3)</div><div style="order:1;align-self:flex-end">second (order 1, self end)</div><div style="order:2;align-self:center">third (order 2, center)</div></div>
+<h4>18 column flex, no height, align-items stretch with width:auto + text children</h4>
+<div class="c" style="display:flex;flex-direction:column">plain text item<span>span item</span><a href="#">link item</a></div>
+<h4>19 max-width items and flex-grow</h4>
+<div class="c" style="display:flex"><div style="flex:1;max-width:120px">max 120</div><div style="flex:1">grows</div><div style="flex:2">grows x2</div></div>
+<h4>20 body-like centered layout (margin:auto in flex)</h4>
+<div class="c" style="display:flex;height:80px"><div style="margin:auto">centred both ways with margin:auto</div></div>

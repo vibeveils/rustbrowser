@@ -1,0 +1,29 @@
+<!DOCTYPE html><meta charset="utf-8"><title>Grid tests</title>
+<style>
+body{font:14px sans-serif;margin:10px} .g{border:2px solid #333;margin:0 0 10px;background:#eef} .g > *{background:#fca;border:1px solid #c60;padding:4px}
+h4{margin:6px 0 2px}
+.repo{display:grid;grid-template-columns:minmax(0,1fr) 220px;gap:16px}
+.holy{display:grid;grid-template-areas:"head head head" "nav main aside" "foot foot foot";grid-template-columns:120px 1fr 100px;gap:6px}
+.holy header{grid-area:head}.holy nav{grid-area:nav}.holy main{grid-area:main}.holy aside{grid-area:aside}.holy footer{grid-area:foot}
+.card { padding: 6px; .title { font-weight: bold; color: #b45309; } &:hover { outline: 1px solid red } > p { margin: 2px 0; color: #555 } }
+@media (min-width: 700px) { .nest-media { .inner { color: #15803d } } }
+@container (min-width: 500px) { .cq { color: #7c3aed } }
+</style>
+<h4>1 fixed columns 100px 1fr 2fr</h4>
+<div class="g" style="display:grid;grid-template-columns:100px 1fr 2fr;gap:8px"><div>100px</div><div>1fr</div><div>2fr</div><div>row 2</div><div>b</div><div>c</div></div>
+<h4>2 repeat(auto-fill, minmax(150px, 1fr))</h4>
+<div class="g" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px"><div>a</div><div>b</div><div>c</div><div>d</div><div>e</div><div>f</div></div>
+<h4>3 GitHub-like: minmax(0,1fr) 220px</h4>
+<div class="g repo"><main>Main column: README text that is fairly long and wraps across lines because it is constrained by the grid track sizing algorithm.</main><aside>About sidebar 220px</aside></div>
+<h4>4 named areas (holy grail)</h4>
+<div class="g holy"><header>header</header><nav>nav</nav><main>main content area<br>second line</main><aside>aside</aside><footer>footer</footer></div>
+<h4>5 spans and explicit lines</h4>
+<div class="g" style="display:grid;grid-template-columns:repeat(4,1fr);gap:4px"><div style="grid-column:span 2">span 2</div><div>c</div><div>d</div><div style="grid-column:2 / -1">2 / -1</div><div style="grid-row:span 2">rows 2</div><div style="grid-column:2/4">2/4</div><div>x</div></div>
+<h4>6 auto columns + align/justify items center, auto-rows 50px</h4>
+<div class="g" style="display:grid;grid-template-columns:auto auto auto;grid-auto-rows:50px;align-items:center;justify-items:center"><div>auto</div><div>auto wider text</div><div>x</div></div>
+<h4>7 single column grid with gap (no template)</h4>
+<div class="g" style="display:grid;gap:6px"><div>one</div><div>two</div></div>
+<h4>8 nesting + @container</h4>
+<div class="card"><div class="title">Nested .title (bold amber)</div><p>Nested &gt; p (grey)</p></div>
+<div class="nest-media"><span class="inner">nested in @media (green)</span></div>
+<div class="cq">container query (purple)</div>

@@ -437,6 +437,8 @@ pub struct Stylesheet {
     pub rules: Vec<StyleRule>,
     /// (@import url, media condition)
     pub imports: Vec<(String, Vec<MediaQueryList>)>,
+    /// Declarations of each @font-face rule
+    pub font_faces: Vec<Vec<Declaration>>,
 }
 
 pub fn parse_stylesheet(src: &str) -> Stylesheet {
@@ -486,7 +488,26 @@ fn parse_rule_list(comps: &[CV], media: &Vec<MediaQueryList>, sheet: &mut Styles
                             parse_rule_list(b, media, sheet, false);
                         }
                     }
-                    ("layer", Some(b)) | ("container", Some(b)) | ("document", Some(b)) | ("scope", Some(b)) => {
+                    ("container", Some(b)) => {
+                        // Container queries are evaluated against the viewport: an
+                        // approximation that matches the common page-level case.
+                        let cond: Vec<CV> = {
+                            let mut v: Vec<CV> = prelude.to_vec();
+                            while let Some(CV::T(Tok::Ws)) = v.first() {
+                                v.remove(0);
+                            }
+                            if let Some(CV::T(Tok::Ident(i))) = v.first() {
+                                if !matches!(i.to_ascii_lowercase().as_str(), "not" | "and" | "or" | "style") {
+                                    v.remove(0); // container name
+                                }
+                            }
+                            v
+                        };
+                        let mut m = media.clone();
+                        m.push(parse_media_query_list(&cond));
+                        parse_rule_list(b, &m, sheet, false);
+                    }
+                    ("layer", Some(b)) | ("document", Some(b)) | ("scope", Some(b)) | ("starting-style", Some(b)) => {
                         parse_rule_list(b, media, sheet, false)
                     }
                     ("import", None) if top => {
@@ -518,7 +539,8 @@ fn parse_rule_list(comps: &[CV], media: &Vec<MediaQueryList>, sheet: &mut Styles
                             sheet.imports.push((u, m));
                         }
                     }
-                    _ => {} // @font-face, @keyframes, @page, @charset, ...: ignored
+                    ("font-face", Some(b)) => sheet.font_faces.push(parse_declarations(b)),
+                    _ => {} // @keyframes, @page, @charset, ...: ignored
                 }
                 i = j + 1;
             }
@@ -533,16 +555,95 @@ fn parse_rule_list(comps: &[CV], media: &Vec<MediaQueryList>, sheet: &mut Styles
                     break;
                 }
                 if let CV::Block(_, body) = &comps[j] {
-                    if let Some(selectors) = parse_selector_list(&comps[start..j]) {
-                        let decls = parse_declarations(body);
-                        if !decls.is_empty() {
-                            sheet.rules.push(StyleRule { selectors, decls, media: media.clone() });
-                        }
-                    }
+                    parse_style_block(&comps[start..j], body, media, sheet, 0);
                 }
                 i = j + 1;
             }
         }
+    }
+}
+
+/// A style rule's block: declarations plus nested rules (CSS Nesting 1).
+/// Nested selectors are resolved by replacing `&` with `:is(<parent>)`, or by
+/// prefixing `:is(<parent>) ` when no `&` is present.
+fn parse_style_block(prelude: &[CV], body: &[CV], media: &Vec<MediaQueryList>, sheet: &mut Stylesheet, depth: u32) {
+    let selectors = match parse_selector_list(prelude) {
+        Some(s) => s,
+        None => return,
+    };
+    // split the body into declaration text and nested rules
+    let mut decl_parts: Vec<CV> = Vec::new();
+    let mut nested: Vec<(Vec<CV>, Vec<CV>)> = Vec::new(); // (prelude, block)
+    let mut stmt: Vec<CV> = Vec::new();
+    for c in body {
+        match c {
+            CV::T(Tok::Semicolon) => {
+                decl_parts.extend(stmt.drain(..));
+                decl_parts.push(c.clone());
+            }
+            CV::Block('{', inner) => {
+                // a {} block always starts a nested rule here (no custom-property blocks)
+                let is_decl = false;
+                if is_decl {
+                    stmt.push(c.clone());
+                } else {
+                    nested.push((core::mem::take(&mut stmt), inner.clone()));
+                }
+            }
+            _ => stmt.push(c.clone()),
+        }
+    }
+    decl_parts.extend(stmt);
+    let decls = parse_declarations(&decl_parts);
+    if !decls.is_empty() {
+        sheet.rules.push(StyleRule { selectors, decls, media: media.clone() });
+    }
+    if depth > 8 {
+        return;
+    }
+    for (pre, block) in nested {
+        let first = pre.iter().find(|x| !matches!(x, CV::T(Tok::Ws)));
+        if let Some(CV::T(Tok::AtKeyword(kw))) = first {
+            let rest: Vec<CV> = pre.iter().skip_while(|x| !matches!(x, CV::T(Tok::AtKeyword(_)))).skip(1).cloned().collect();
+            match kw.as_str() {
+                "media" => {
+                    let mut m = media.clone();
+                    m.push(parse_media_query_list(&rest));
+                    parse_style_block(prelude, &block, &m, sheet, depth + 1);
+                }
+                "supports" => {
+                    if eval_supports(&rest) {
+                        parse_style_block(prelude, &block, media, sheet, depth + 1);
+                    }
+                }
+                "container" | "layer" | "scope" => parse_style_block(prelude, &block, media, sheet, depth + 1),
+                _ => {}
+            }
+            continue;
+        }
+        // resolve the nested selector list against the parent
+        let parent: Vec<CV> = prelude.to_vec();
+        let mut resolved: Vec<CV> = Vec::new();
+        for (k, part) in pre.split(|x| matches!(x, CV::T(Tok::Comma))).enumerate() {
+            if k > 0 {
+                resolved.push(CV::T(Tok::Comma));
+            }
+            let has_amp = part.iter().any(|x| matches!(x, CV::T(Tok::Delim('&'))));
+            if !has_amp {
+                resolved.push(CV::T(Tok::Colon));
+                resolved.push(CV::Func("is".into(), parent.clone()));
+                resolved.push(CV::T(Tok::Ws));
+            }
+            for x in part {
+                if matches!(x, CV::T(Tok::Delim('&'))) {
+                    resolved.push(CV::T(Tok::Colon));
+                    resolved.push(CV::Func("is".into(), parent.clone()));
+                } else {
+                    resolved.push(x.clone());
+                }
+            }
+        }
+        parse_style_block(&resolved, &block, media, sheet, depth + 1);
     }
 }
 
