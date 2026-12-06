@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<!-- expect:
+order=capture-doc,target,bubble-div,bubble-doc
+custom=42
+stopped=1
+handler-attr
+once=1
+prevented=true
+-->
+<!-- harness: {} -->
+<body><div id="d"><button id="b" onclick="document.getElementById('r').textContent='handler-attr'">x</button></div><p id="r"></p><p id="o"></p>
+<script>
+var o = document.getElementById('o'), order = [];
+document.addEventListener('click', function(){ order.push('capture-doc') }, true);
+document.getElementById('d').addEventListener('click', function(){ order.push('bubble-div') });
+document.addEventListener('click', function(){ order.push('bubble-doc') });
+var b = document.getElementById('b');
+b.addEventListener('click', function(){ order.push('target') });
+b.click();
+var lines = ['order=' + order.join(',')];
+document.addEventListener('ping', function(e){ lines.push('custom=' + e.detail) });
+document.dispatchEvent(new CustomEvent('ping', {detail: 42}));
+var n = 0; var d = document.getElementById('d');
+d.addEventListener('x', function(e){ e.stopPropagation(); n++ });
+document.addEventListener('x', function(){ n += 100 });
+d.dispatchEvent(new Event('x', {bubbles:true})); lines.push('stopped=' + n);
+var c = 0; d.addEventListener('y', function(){ c++ }, {once:true}); d.dispatchEvent(new Event('y')); d.dispatchEvent(new Event('y')); lines.push('once=' + c);
+var e = new Event('z', {cancelable:true}); d.addEventListener('z', function(ev){ ev.preventDefault() }); d.dispatchEvent(e); lines.push('prevented=' + e.defaultPrevented);
+o.textContent = lines.join(' ');
+</script>

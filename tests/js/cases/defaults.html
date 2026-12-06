@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<!-- expect:
+log:"op":"done","seq":1,"action":"navigate","url":"http://test.local/app/next.html"
+log:"op":"done","seq":1,"action":"none"
+log:"op":"submit"
+checked=true changes=1
+log:"op":"pushState","url":"http://test.local/app/page2"
+push-blocked=SecurityError
+-->
+<!-- harness: { events: [ { kind: 'click', target: 'go', x: 5, y: 5 }, { kind: 'click', target: 'stop', x: 5, y: 5 }, { kind: 'click', target: 'cb', x: 1, y: 1 }, { kind: 'click', target: 'sub', x: 1, y: 1 } ] } -->
+<body><a id="go" href="next.html">go</a> <a id="stop" href="nope.html">stop</a>
+<form id="f" action="/search"><input type="checkbox" id="cb"><input name="q" value="x"><button id="sub">Search</button></form>
+<p id="o"></p><p id="p"></p>
+<script>
+document.getElementById('stop').addEventListener('click', function(e){ e.preventDefault(); });
+var changes = 0, cb = document.getElementById('cb');
+cb.addEventListener('change', function(){ changes++; document.getElementById('o').textContent = 'checked=' + cb.checked + ' changes=' + changes; });
+history.pushState({a:1}, '', '/app/page2');
+try { history.pushState(null, '', 'http://evil.example/'); } catch (e) { document.getElementById('p').textContent = 'push-blocked=' + e.name; }
+</script>

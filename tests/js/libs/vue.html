@@ -1,0 +1,23 @@
+<!DOCTYPE html><title>Vue</title>
+<!-- expect:
+Vue 3 app
+count is 1
+double 2
+item: a
+item: c
+-->
+<!-- harness: { events: [{ kind: 'click', target: 'inc', x: 1, y: 1 }] } -->
+<div id="app">
+  <h1>{{ title }}</h1>
+  <button id="inc" @click="count++">count is {{ count }}</button>
+  <p>double {{ double }}</p>
+  <ul><li v-for="i in items" :key="i" :class="{ odd: i !== 'b' }">item: {{ i }}</li></ul>
+  <p v-if="count > 5">many</p>
+</div>
+<script src="lib/vue.global.prod.js"></script>
+<script>
+Vue.createApp({
+  data() { return { title: 'Vue 3 app', count: 0, items: ['a', 'b', 'c'] }; },
+  computed: { double() { return this.count * 2; } },
+}).mount('#app');
+</script>

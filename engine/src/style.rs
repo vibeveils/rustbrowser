@@ -1143,6 +1143,13 @@ fn matches_from(env: &MatchEnv, el: NodeId, parts: &[(Compound, Combinator)], i:
 
 // --------------------------------------------------------- computing styles
 
+pub struct RuleInfo {
+    pub origin: &'static str,
+    pub selector: String,
+    pub specificity: u32,
+    pub decls: Vec<(String, String, bool)>,
+}
+
 pub struct ComputedSet {
     pub normal: Style,
     pub before: Option<Style>,
@@ -1240,6 +1247,43 @@ impl Resolver {
             out[n] = Some(set);
         }
         out
+    }
+
+    /// The rules that apply to `el` (normal elements only), most important
+    /// first, for developer tools. Each entry: (origin, selector, specificity,
+    /// declarations [(name, value, important)]).
+    pub fn matched_rules(&mut self, dom: &Dom, el: NodeId, vw: f32, vh: f32, dark: bool) -> Vec<RuleInfo> {
+        if self.sheets.dirty {
+            self.sheets.build_index();
+        }
+        let env = MatchEnv { dom, vw, vh, dark, hover: &[] };
+        let e = match dom.elem(el) {
+            Some(e) => e,
+            None => return Vec::new(),
+        };
+        let s = &self.sheets;
+        let mut out: Vec<(u8, u32, usize, RuleInfo)> = Vec::new();
+        let decl_list = |d: &[crate::css::Declaration]| d.iter().map(|d| (d.name.clone(), crate::css::cv_to_string(&d.value).trim().to_string(), d.important)).collect::<Vec<_>>();
+        for (idx, ent) in s.entries.iter().enumerate() {
+            let _ = idx;
+            let (origin, sheet) = &s.sheets[ent.sheet];
+            let rule = &sheet.rules[ent.rule];
+            let sel = &rule.selectors[ent.sel];
+            if sel.pseudo_element.is_some() || (!rule.media.is_empty() && !media_matches(&rule.media, &env)) || !selector_matches(&env, el, sel) {
+                continue;
+            }
+            let ua = *origin == Origin::UserAgent;
+            out.push((if ua { 0 } else { 2 }, sel.specificity, ent.order, RuleInfo { origin: if ua { "user agent" } else { "stylesheet" }, selector: sel.text.clone(), specificity: sel.specificity, decls: decl_list(&rule.decls) }));
+        }
+        let hints = presentational_hints(dom, el);
+        if !hints.is_empty() {
+            out.push((1, 0, 0, RuleInfo { origin: "presentational attributes", selector: String::new(), specificity: 0, decls: decl_list(&hints) }));
+        }
+        if let Some(st) = e.attr("style") {
+            out.push((3, u32::MAX, usize::MAX, RuleInfo { origin: "style attribute", selector: String::new(), specificity: u32::MAX, decls: decl_list(&parse_inline_style(st)) }));
+        }
+        out.sort_by(|a, b| (b.0, b.1, b.2).cmp(&(a.0, a.1, a.2)));
+        out.into_iter().map(|x| x.3).collect()
     }
 
     fn compute_element(&self, dom: &Dom, el: NodeId, parent: &Style, env: &MatchEnv, media_cache: &mut Vec<Option<bool>>, root_fs: &mut f32) -> ComputedSet {
@@ -3008,6 +3052,7 @@ img { display: inline; }
 input, select, button, textarea { display: inline-block; font: 13.333px sans-serif; color: black; }
 input, textarea { border: 2px inset #e8e8e8; background-color: white; padding: 1px 2px; }
 input[type=checkbox i], input[type=radio i] { border: 1px solid #767676; padding: 0; margin: 3px 3px 3px 4px; }
+input[type=radio i] { border-radius: 7px; }
 button, input[type=submit i], input[type=button i], input[type=reset i], select { border: 2px outset #e0e0e0; background-color: #efefef; padding: 1px 6px; }
 textarea { white-space: pre-wrap; font-family: monospace; }
 summary { display: block; }

@@ -16,10 +16,20 @@ cargo build -p relay --release
 # dist/browser.html: everything inlined (works from file:// too, in fetch mode)
 mkdir -p dist
 {
-  sed '/<script src="browser.js"><\/script>/,$d' web/index.html
+  sed '/<script src="scripting.js"><\/script>/,$d' web/index.html
   printf '<script type="application/octet-stream" id="engine-wasm">'
   base64 -w0 web/engine.wasm
+  printf '</script>\n<script type="text/plain" id="rwb-runtime">'
+  sed 's#</script#<\\/script#g' web/runtime.js
   printf '</script>\n<script>\n'
+  cat web/scripting.js
+  printf '\n'
+  cat web/devtools.js
+  printf '\n'
+  cat web/menu.js
+  printf '\n'
+  cat web/settings.js
+  printf '\n'
   cat web/browser.js
   printf '</script>\n</body>\n</html>\n'
 } > dist/browser.html

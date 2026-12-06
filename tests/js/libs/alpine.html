@@ -1,0 +1,14 @@
+<!DOCTYPE html><title>Alpine</title>
+<!-- expect:
+Alpine count: 1
+shown
+fruit: apple
+fruit: pear
+-->
+<!-- harness: { events: [{ kind: 'click', target: 'abtn', x: 1, y: 1 }], wait: 2500 } -->
+<div x-data="{ count: 0, open: true, fruits: ['apple', 'pear'] }">
+  <button id="abtn" @click="count++">Alpine count: <span x-text="count"></span></button>
+  <p x-show="open">shown</p>
+  <template x-for="f in fruits"><p x-text="'fruit: ' + f"></p></template>
+</div>
+<script src="lib/alpine.min.js"></script>

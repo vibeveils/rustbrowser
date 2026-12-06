@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use alloc::format;
 use crate::url::{percent_decode, Url};
 
-pub const USER_AGENT: &str = "RustWasmBrowser/0.1 (lightweight; no-JS)";
+pub const USER_AGENT: &str = "Mozilla/5.0 (compatible; rwb/0.3; lightweight)";
 
 pub struct Response {
     pub status: u16,
@@ -60,6 +60,52 @@ pub fn build_request(method: &str, url: &Url, body: &[u8], content_type: &str, c
     s.push_str("Connection: close\r\n");
     if method != "GET" && method != "HEAD" {
         s.push_str(&format!("Content-Type: {}\r\nContent-Length: {}\r\n", content_type, body.len()));
+    }
+    s.push_str("\r\n");
+    let mut out = s.into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+/// A request with caller-supplied header fields (for script-initiated
+/// fetches). Fields with invalid names or values are skipped; the caller is
+/// responsible for removing forbidden request headers first.
+pub fn build_request_ex(method: &str, url: &Url, body: &[u8], headers: &[(String, String)], cookie: Option<&str>) -> Vec<u8> {
+    let valid_name = |k: &str| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+    let valid_value = |v: &str| !v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0);
+    let has = |n: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
+    let mut s = String::new();
+    s.push_str(method);
+    s.push(' ');
+    s.push_str(&url.request_target());
+    s.push_str(" HTTP/1.1\r\nHost: ");
+    s.push_str(&url.host_header());
+    s.push_str("\r\nUser-Agent: ");
+    s.push_str(USER_AGENT);
+    s.push_str("\r\n");
+    if !has("accept") {
+        s.push_str("Accept: */*\r\n");
+    }
+    if !has("accept-language") {
+        s.push_str("Accept-Language: en\r\n");
+    }
+    s.push_str("Accept-Encoding: identity\r\n");
+    for (k, v) in headers {
+        if valid_name(k) && valid_value(v) && !k.eq_ignore_ascii_case("content-length") && !k.eq_ignore_ascii_case("host") && !k.eq_ignore_ascii_case("cookie") && !k.eq_ignore_ascii_case("connection") && !k.eq_ignore_ascii_case("accept-encoding") && !k.eq_ignore_ascii_case("transfer-encoding") {
+            s.push_str(k);
+            s.push_str(": ");
+            s.push_str(v.trim());
+            s.push_str("\r\n");
+        }
+    }
+    if let Some(c) = cookie {
+        s.push_str("Cookie: ");
+        s.push_str(c);
+        s.push_str("\r\n");
+    }
+    s.push_str("Connection: close\r\n");
+    if !body.is_empty() || !(method == "GET" || method == "HEAD" || method == "OPTIONS") {
+        s.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     s.push_str("\r\n");
     let mut out = s.into_bytes();

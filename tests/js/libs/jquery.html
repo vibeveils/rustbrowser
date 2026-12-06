@@ -1,0 +1,26 @@
+<!DOCTYPE html><title>jQuery</title>
+<!-- expect:
+jQuery 3.7.1
+added-item
+ajax=hello from json
+clicked via jquery
+each:red,green,blue
+-->
+<!-- harness: { events: [{ kind: 'click', target: 'btn', x: 1, y: 1 }] } -->
+<h1 id="out">loading…</h1>
+<ul id="list"><li>one</li><li>two</li></ul>
+<p id="ajax"></p><p id="each"></p>
+<button id="btn">Click me</button><p id="clicked"></p>
+<script src="lib/jquery.min.js"></script>
+<script>
+$(function () {
+  $('#out').html('jQuery ' + $.fn.jquery);
+  $('li').addClass('item').css('color', 'crimson');
+  $('#list').append($('<li>').text('added-item'));
+  $.getJSON('data.json').done(function (d) {
+    $('#ajax').text('ajax=' + d.msg);
+    $('#each').text('each:' + $.map(d.items, function (x) { return x; }).join(','));
+  }).fail(function (x, s, e) { $('#ajax').text('ajax failed ' + s + ' ' + e); });
+  $('#btn').on('click', function () { $('#clicked').text('clicked via jquery').fadeIn(); });
+});
+</script>

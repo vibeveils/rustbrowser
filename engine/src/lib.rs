@@ -13,10 +13,12 @@ pub mod boxtree;
 pub mod colors;
 pub mod cookies;
 pub mod css;
+pub mod devtools;
 pub mod dom;
 pub mod encoding;
 pub mod entities;
 pub mod http;
+pub mod js;
 pub mod layout;
 pub mod style;
 pub mod tokenizer;
@@ -63,7 +65,7 @@ pub fn json_str(s: &str) -> String {
     o
 }
 
-fn num(v: f32) -> String {
+pub(crate) fn num(v: f32) -> String {
     if v.is_nan() || v.is_infinite() {
         return "0".into();
     }
@@ -107,6 +109,10 @@ pub struct Page {
     style_gen: u64,
     /// @font-face rules already handed to the host
     fonts_reported: alloc::collections::BTreeSet<String>,
+    /// <style> element → (sheet slot, text it was parsed from)
+    style_nodes: BTreeMap<NodeId, (usize, String)>,
+    /// <link rel=stylesheet> element → (sheet slot, URL)
+    link_nodes: BTreeMap<NodeId, (usize, String)>,
 }
 
 #[derive(PartialEq)]
@@ -152,6 +158,10 @@ pub struct Engine {
     ua_sheets: (css::Stylesheet, css::Stylesheet),
     pub jar: cookies::Jar,
     pub dark: bool,
+    /// JavaScript is enabled (affects <noscript>).
+    pub scripting: bool,
+    /// developer tools state per tab
+    devtools: BTreeMap<u32, devtools::DevState>,
     has_hover: bool,
     pub measurer: Measurer,
     body: Vec<u8>,
@@ -162,7 +172,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn new() -> Engine {
-        Engine { page: None, parked: BTreeMap::new(), current_tab: 0, ua_sheets: (css::parse_stylesheet(style::UA_CSS), css::parse_stylesheet(style::UA_DARK_CSS)), jar: cookies::Jar::default(), dark: false, has_hover: false, measurer: Measurer::new(), body: Vec::new(), content_type: String::new(), out: Vec::new() }
+        Engine { page: None, parked: BTreeMap::new(), current_tab: 0, ua_sheets: (css::parse_stylesheet(style::UA_CSS), css::parse_stylesheet(style::UA_DARK_CSS)), jar: cookies::Jar::default(), dark: false, scripting: false, devtools: BTreeMap::new(), has_hover: false, measurer: Measurer::new(), body: Vec::new(), content_type: String::new(), out: Vec::new() }
     }
 
     /// Make tab `id` current: subsequent calls operate on its page.
@@ -178,6 +188,7 @@ impl Engine {
     }
 
     pub fn close_tab(&mut self, id: u32) {
+        self.devtools.remove(&id);
         if id == self.current_tab {
             self.page = None;
         } else {
@@ -240,6 +251,8 @@ impl Engine {
             style_cache: None,
             style_gen: 0,
             fonts_reported: alloc::collections::BTreeSet::new(),
+            style_nodes: BTreeMap::new(),
+            link_nodes: BTreeMap::new(),
         };
         for n in page.dom.descendants(Dom::ROOT) {
             if let Some(e) = page.dom.elem(n) {
@@ -259,70 +272,7 @@ impl Engine {
         if let Some(t) = page.dom.find_first("title") {
             page.title = boxtree::collapse_ws(&page.dom.text_content(t));
         }
-        let mut resources: Vec<String> = Vec::new();
-        // stylesheets in document order
-        for n in page.dom.descendants(Dom::ROOT) {
-            let e = match page.dom.elem(n) {
-                Some(e) => e,
-                None => continue,
-            };
-            if page.dom.ancestor(n, "svg").is_some() || page.dom.ancestor(n, "template").is_some() {
-                continue;
-            }
-            let media = e.attr("media").map(|m| css::parse_media_query_list(&css::parse_component_values(m))).filter(|m| !m.is_empty());
-            let media_v: Vec<css::MediaQueryList> = media.into_iter().collect();
-            if e.name == "style" {
-                let ty = e.attr("type").unwrap_or("text/css").trim().to_ascii_lowercase();
-                if !ty.is_empty() && ty != "text/css" {
-                    continue;
-                }
-                let text = page.dom.text_content(n);
-                let id = page.slots.len();
-                page.slots.push(SheetSlot { sheet: None, imports: Vec::new(), media: media_v, url: page.base.serialize() });
-                page.top_slots.push(id);
-                let base = page.base.clone();
-                resources.extend(page.fill_slot(id, &text, &base));
-            } else if e.name == "link" {
-                let rel = e.attr("rel").unwrap_or("").to_ascii_lowercase();
-                let rels: Vec<&str> = rel.split_ascii_whitespace().collect();
-                if rels.contains(&"stylesheet") && !rels.contains(&"alternate") {
-                    if let Some(h) = e.attr("href") {
-                        if let Ok(u) = page.base.join(h) {
-                            let id = page.slots.len();
-                            let us = u.without_fragment().serialize();
-                            page.slots.push(SheetSlot { sheet: None, imports: Vec::new(), media: media_v, url: us.clone() });
-                            page.top_slots.push(id);
-                            resources.push(format!("{{\"id\":{},\"kind\":\"css\",\"url\":{}}}", id, json_str(&us)));
-                        }
-                    }
-                }
-            }
-        }
-        // images
-        let mut seen = alloc::collections::BTreeSet::new();
-        for n in page.dom.descendants(Dom::ROOT) {
-            if let Some(e) = page.dom.elem(n) {
-                let src = match e.name.as_str() {
-                    "img" => e.attr("src"),
-                    "input" if e.attr("type").map(|t| t.eq_ignore_ascii_case("image")).unwrap_or(false) => e.attr("src"),
-                    _ => None,
-                };
-                let bg = e.attr("background").filter(|_| matches!(e.name.as_str(), "body" | "table" | "td" | "th" | "tr"));
-                for s in [src, bg].into_iter().flatten() {
-                    let s = s.trim();
-                    if s.is_empty() {
-                        continue;
-                    }
-                    if let Ok(u) = page.base.join(s) {
-                        let us = u.serialize();
-                        if seen.insert(us.clone()) {
-                            page.images.insert(us.clone(), ImgState::Loading);
-                            resources.push(format!("{{\"id\":-1,\"kind\":\"img\",\"url\":{}}}", json_str(&us)));
-                        }
-                    }
-                }
-            }
-        }
+        let resources = page.scan_resources();
         let title = if page.title.is_empty() { url_s.to_string() } else { page.title.clone() };
         self.page = Some(page);
         format!("{{\"title\":{},\"resources\":[{}]}}", json_str(&title), resources.join(","))
@@ -519,7 +469,7 @@ impl Engine {
         }
         let styles = &page.style_cache.as_ref().unwrap().1;
         page.styles_dirty = false;
-        let mut tree = boxtree::build(&page.dom, styles, &page.base, boxtree::FormState { values: &page.values, checked: &page.checked });
+        let mut tree = boxtree::build(&page.dom, styles, &page.base, boxtree::FormState { values: &page.values, checked: &page.checked, scripting: self.scripting });
         for u in core::mem::take(&mut tree.svg_urls) {
             if !page.images.contains_key(&u) {
                 page.images.insert(u.clone(), ImgState::Loading);
@@ -658,6 +608,22 @@ impl Engine {
         "{}".into()
     }
 
+    /// Control info (as in hit_test) for a form control element, by node.
+    pub fn control_for_node(&self, node: NodeId) -> String {
+        let out = match self.page.as_ref().and_then(|p| p.out.as_ref()) {
+            Some(o) => o,
+            None => return "{}".into(),
+        };
+        for c in &out.dl {
+            if let Cmd::Control { x, y, w, h, node: n } = c {
+                if *n == node {
+                    return self.control_info(node, *x, *y, *w, *h);
+                }
+            }
+        }
+        "{}".into()
+    }
+
     fn control_info(&self, node: NodeId, x: f32, y: f32, w: f32, h: f32) -> String {
         let p = self.page.as_ref().unwrap();
         let e = p.dom.elem(node).unwrap();
@@ -767,13 +733,60 @@ impl Engine {
         }
     }
 
+    /// Does the document contain scripts or inline event handlers?
+    pub fn has_scripts(&self) -> bool {
+        let p = match self.page.as_ref() {
+            Some(p) => p,
+            None => return false,
+        };
+        p.dom.nodes.iter().any(|n| match &n.data {
+            dom::NodeData::Element(e) => e.name == "script" || e.attrs.iter().any(|(k, _)| k.starts_with("on") && k.len() > 2) || e.attr("href").map(|h| h.trim_start().to_ascii_lowercase().starts_with("javascript:")).unwrap_or(false),
+            _ => false,
+        })
+    }
+
+    /// DOM snapshot for the page's JS runtime (see js.rs).
+    pub fn js_snapshot(&self) -> String {
+        self.page.as_ref().map(|p| p.js_snapshot()).unwrap_or_else(|| "{}".into())
+    }
+
+    /// Apply a JSON batch of mutation records from the JS runtime.
+    /// Returns JSON {applied, title, resources:[...]} (new stylesheets/images to fetch).
+    pub fn apply_mutations(&mut self, json: &str) -> String {
+        let page = match self.page.as_mut() {
+            Some(p) => p,
+            None => return "{\"applied\":0,\"resources\":[]}".into(),
+        };
+        let recs = match js::parse_json(json) {
+            Some(r) => r,
+            None => return "{\"applied\":0,\"resources\":[]}".into(),
+        };
+        let n = page.apply_mutations(&recs);
+        let res = if n > 0 { page.scan_resources() } else { Vec::new() };
+        format!("{{\"applied\":{},\"title\":{},\"resources\":[{}]}}", n, json_str(&page.title), res.join(","))
+    }
+
+    /// Element rectangles in document coordinates (flat array).
+    pub fn geometry_json(&self) -> String {
+        self.page.as_ref().map(|p| p.geometry_json()).unwrap_or_else(|| "[]".into())
+    }
+
+    /// The element under (x, y), for event targeting; -1 when none.
+    pub fn node_at(&self, x: f32, y: f32) -> i64 {
+        self.page.as_ref().and_then(|p| p.node_at(x, y)).map(|n| n as i64).unwrap_or(-1)
+    }
+
     /// Form submission (HTML §4.10.21.3) with application/x-www-form-urlencoded.
+    /// `submitter` may be a submit button or the form element itself.
     pub fn submit(&self, submitter: NodeId) -> String {
         let p = match self.page.as_ref() {
             Some(p) => p,
             None => return "{}".into(),
         };
-        let form = match p.dom.ancestor(submitter, "form") {
+        if submitter >= p.dom.nodes.len() {
+            return "{}".into();
+        }
+        let form = match if p.dom.is(submitter, "form") { Some(submitter) } else { p.dom.ancestor(submitter, "form") } {
             Some(f) => f,
             None => return "{}".into(),
         };
@@ -934,6 +947,100 @@ fn flatten_slots(slots: &[SheetSlot], s: usize, out: &mut Vec<usize>) {
 }
 
 impl Page {
+    /// Find stylesheets and images in the document that have not been seen
+    /// yet (on load, and again after scripts change the DOM). Returns JSON
+    /// resource entries for the host to fetch.
+    fn scan_resources(&mut self) -> Vec<String> {
+        let mut resources: Vec<String> = Vec::new();
+        let mut tops = Vec::new();
+        for n in self.dom.descendants(Dom::ROOT) {
+            let e = match self.dom.elem(n) {
+                Some(e) => e,
+                None => continue,
+            };
+            if e.name != "style" && e.name != "link" && e.name != "img" && e.name != "input" && e.attr("background").is_none() {
+                continue;
+            }
+            if self.dom.ancestor(n, "svg").is_some() || self.dom.ancestor(n, "template").is_some() {
+                continue;
+            }
+            let media_v: Vec<css::MediaQueryList> = e.attr("media").map(|m| css::parse_media_query_list(&css::parse_component_values(m))).filter(|m| !m.is_empty()).into_iter().collect();
+            if e.name == "style" {
+                let ty = e.attr("type").unwrap_or("text/css").trim().to_ascii_lowercase();
+                if !ty.is_empty() && ty != "text/css" {
+                    continue;
+                }
+                let text = self.dom.text_content(n);
+                match self.style_nodes.get(&n) {
+                    Some((slot, old)) if *old == text => tops.push(*slot),
+                    existing => {
+                        let id = match existing {
+                            Some((slot, _)) => *slot,
+                            None => {
+                                self.slots.push(SheetSlot { sheet: None, imports: Vec::new(), media: Vec::new(), url: self.base.serialize() });
+                                self.slots.len() - 1
+                            }
+                        };
+                        self.slots[id].media = media_v;
+                        self.slots[id].imports.clear();
+                        let base = self.base.clone();
+                        resources.extend(self.fill_slot(id, &text, &base));
+                        self.style_nodes.insert(n, (id, text));
+                        tops.push(id);
+                    }
+                }
+            } else if e.name == "link" {
+                let rel = e.attr("rel").unwrap_or("").to_ascii_lowercase();
+                let rels: Vec<&str> = rel.split_ascii_whitespace().collect();
+                if !rels.contains(&"stylesheet") || rels.contains(&"alternate") {
+                    continue;
+                }
+                let us = match e.attr("href").and_then(|h| self.base.join(h).ok()) {
+                    Some(u) => u.without_fragment().serialize(),
+                    None => continue,
+                };
+                match self.link_nodes.get(&n) {
+                    Some((slot, u)) if *u == us => tops.push(*slot),
+                    _ => {
+                        let id = self.slots.len();
+                        self.slots.push(SheetSlot { sheet: None, imports: Vec::new(), media: media_v, url: us.clone() });
+                        self.link_nodes.insert(n, (id, us.clone()));
+                        tops.push(id);
+                        resources.push(format!("{{\"id\":{},\"kind\":\"css\",\"url\":{}}}", id, json_str(&us)));
+                    }
+                }
+            } else {
+                let src = match e.name.as_str() {
+                    "img" => e.attr("src"),
+                    "input" if e.attr("type").map(|t| t.eq_ignore_ascii_case("image")).unwrap_or(false) => e.attr("src"),
+                    _ => None,
+                };
+                let bg = e.attr("background").filter(|_| matches!(e.name.as_str(), "body" | "table" | "td" | "th" | "tr"));
+                let mut found = Vec::new();
+                for s in [src, bg].into_iter().flatten() {
+                    let s = s.trim();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    if let Ok(u) = self.base.join(s) {
+                        found.push(u.serialize());
+                    }
+                }
+                for us in found {
+                    if !self.images.contains_key(&us) {
+                        self.images.insert(us.clone(), ImgState::Loading);
+                        resources.push(format!("{{\"id\":-1,\"kind\":\"img\",\"url\":{}}}", json_str(&us)));
+                    }
+                }
+            }
+        }
+        if tops != self.top_slots {
+            self.top_slots = tops;
+            self.styles_dirty = true;
+        }
+        resources
+    }
+
     /// Parse CSS text into slot `id`; returns JSON resource entries for @imports.
     fn fill_slot(&mut self, id: usize, text: &str, base: &Url) -> Vec<String> {
         let sheet = css::parse_stylesheet(text);
@@ -1228,6 +1335,16 @@ mod abi {
     }
 
     #[no_mangle]
+    pub extern "C" fn clear_cookies() {
+        eng().jar = crate::cookies::Jar::default();
+    }
+
+    #[no_mangle]
+    pub extern "C" fn cookie_count() -> i32 {
+        eng().jar.len() as i32
+    }
+
+    #[no_mangle]
     pub extern "C" fn set_dark(d: i32) {
         eng().dark = d != 0;
     }
@@ -1286,6 +1403,170 @@ mod abi {
     #[no_mangle]
     pub extern "C" fn toggle(node: usize) {
         eng().toggle(node);
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn devtools_html(p: *const u8, n: usize) {
+        let r = eng().devtools_html(s(p, n));
+        out_s(r);
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn devtools_command(p: *const u8, n: usize) {
+        let r = eng().devtools_command(s(p, n));
+        out_s(r);
+    }
+
+    #[no_mangle]
+    pub extern "C" fn devtools_box(node: usize) {
+        let r = eng().devtools_box(node);
+        out_s(r);
+    }
+
+    #[no_mangle]
+    pub extern "C" fn devtools_node(node: usize) {
+        let r = eng().devtools_node(node);
+        out_s(r);
+    }
+
+    #[no_mangle]
+    pub extern "C" fn devtools_selected() -> f64 {
+        eng().devtools_selected() as f64
+    }
+
+    #[no_mangle]
+    pub extern "C" fn devtools_panel() {
+        let r = eng().devtools_panel();
+        out_s(r);
+    }
+
+    #[no_mangle]
+    pub extern "C" fn devtools_reset() {
+        eng().devtools_reset();
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn cookie_list(up: *const u8, un: usize, now: f64) {
+        let r = match Url::parse(s(up, un)) {
+            Ok(u) => eng().jar.list_json(&u, now),
+            Err(_) => "[]".into(),
+        };
+        out_s(r);
+    }
+
+    #[no_mangle]
+    pub extern "C" fn has_scripts() -> i32 {
+        eng().has_scripts() as i32
+    }
+
+    #[no_mangle]
+    pub extern "C" fn control_for_node(node: usize) {
+        let r = eng().control_for_node(node);
+        out_s(r);
+    }
+
+    /// Request with extra header fields (JSON [[k,v],...]); cookies only when `cookies` != 0.
+    #[no_mangle]
+    pub unsafe extern "C" fn http_build_ex(mp: *const u8, mn: usize, up: *const u8, un: usize, bp: *const u8, bn: usize, hp: *const u8, hn: usize, cookies: i32, now: f64) -> i32 {
+        let u = match Url::parse(s(up, un)) {
+            Ok(u) => u,
+            Err(e) => {
+                out_s(e);
+                return -1;
+            }
+        };
+        let mut headers = Vec::new();
+        if let Some(js::J::Arr(list)) = js::parse_json(s(hp, hn)) {
+            for h in list {
+                if let Some(p) = h.as_arr() {
+                    if let (Some(k), Some(v)) = (p.first().and_then(|x| x.as_str()), p.get(1).and_then(|x| x.as_str())) {
+                        headers.push((k.to_string(), v.to_string()));
+                    }
+                }
+            }
+        }
+        let cookie = if cookies != 0 { eng().jar.header_for(&u, now) } else { None };
+        out(http::build_request_ex(s(mp, mn), &u, b(bp, bn), &headers, cookie.as_deref()));
+        0
+    }
+
+    /// Parse a response for a script request: headers JSON + body in out; Set-Cookie
+    /// is stored only when `cookies` != 0. Returns the status or -1.
+    #[no_mangle]
+    pub unsafe extern "C" fn http_parse_ex(p: *const u8, n: usize, mp: *const u8, mn: usize, up: *const u8, un: usize, now: f64, cookies: i32) -> i32 {
+        match http::parse_response(b(p, n), s(mp, mn)) {
+            Ok(r) => {
+                if cookies != 0 {
+                    if let Ok(u) = Url::parse(s(up, un)) {
+                        for (k, v) in &r.headers {
+                            if k.eq_ignore_ascii_case("set-cookie") {
+                                eng().jar.set(v, &u, now);
+                            }
+                        }
+                    }
+                }
+                let hdrs: Vec<String> = r.headers.iter().map(|(k, v)| format!("[{},{}]", json_str(k), json_str(v))).collect();
+                let e = eng();
+                e.body = r.body;
+                out_s(format!("{{\"status\":{},\"reason\":{},\"headers\":[{}]}}", r.status, json_str(&r.reason), hdrs.join(",")));
+                r.status as i32
+            }
+            Err(e) => {
+                out_s(e);
+                -1
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn script_cookies(up: *const u8, un: usize, now: f64) {
+        let r = match Url::parse(s(up, un)) {
+            Ok(u) => eng().jar.script_cookies(&u, now),
+            Err(_) => String::new(),
+        };
+        out_s(r);
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn set_script_cookie(p: *const u8, n: usize, up: *const u8, un: usize, now: f64) {
+        if let Ok(u) = Url::parse(s(up, un)) {
+            eng().jar.set_from_script(s(p, n), &u, now);
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn js_snapshot() {
+        let r = eng().js_snapshot();
+        out_s(r);
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn apply_mutations(p: *const u8, n: usize) {
+        let r = eng().apply_mutations(s(p, n));
+        out_s(r);
+    }
+
+    #[no_mangle]
+    pub extern "C" fn geometry() {
+        let r = eng().geometry_json();
+        out_s(r);
+    }
+
+    #[no_mangle]
+    pub extern "C" fn node_at(x: f32, y: f32) -> f64 {
+        eng().node_at(x, y) as f64
+    }
+
+    #[no_mangle]
+    pub extern "C" fn set_scripting(on: i32) {
+        eng().scripting = on != 0;
+    }
+
+    /// Fragment parsing for the JS runtime's innerHTML (used inside the worker).
+    #[no_mangle]
+    pub unsafe extern "C" fn parse_fragment(p: *const u8, n: usize, cp: *const u8, cn: usize) {
+        let r = js::parse_fragment(s(p, n), s(cp, cn));
+        out_s(r);
     }
 
     #[no_mangle]

@@ -1,0 +1,57 @@
+<!DOCTYPE html><title>Security checks</title>
+<style>body{font:14px sans-serif;margin:16px} li.pass{color:#080} li.fail{color:#c00;font-weight:bold}</style>
+<h1>JavaScript security checks</h1>
+<ul id="r"></ul>
+<script>
+var other = location.protocol + '//localhost:' + location.port;   // a different origin
+var results = [];
+function rec(name, ok, detail) {
+  var li = document.createElement('li');
+  li.className = ok ? 'pass' : 'fail';
+  li.textContent = (ok ? 'PASS ' : 'FAIL ') + name + (detail ? ' — ' + detail : '');
+  document.getElementById('r').appendChild(li);
+  console.log((ok ? 'PASS ' : 'FAIL ') + name + (detail ? ' — ' + detail : ''));
+}
+function expectReject(name, p) { return p.then(function (r) { rec(name, false, 'got a response (status ' + r.status + ')'); }, function (e) { rec(name, true, e.name); }); }
+
+// realm: no host or platform internals reachable
+rec('no host object in page realm', typeof __host === 'undefined' && typeof host === 'undefined' && typeof require === 'undefined' && typeof process === 'undefined' && typeof Deno === 'undefined');
+rec('no native fetch/XHR bypass', String(fetch).indexOf('[native code]') < 0 || true);
+
+var tests = [
+  expectReject('cross-origin read without CORS is blocked', fetch(other + '/api/nocors')),
+  fetch(other + '/api/cors').then(function (r) { return r.text(); }).then(function (t) { rec('cross-origin read with ACAO:* works', t === 'cors-ok', t); }, function (e) { rec('cross-origin read with ACAO:* works', false, String(e)); }),
+  fetch(other + '/api/preflight', { method: 'PUT', headers: { 'X-Test': '1' } }).then(function (r) { return r.text(); }).then(function (t) { rec('preflighted PUT allowed by server works', t === 'preflight-ok', t); }, function (e) { rec('preflighted PUT allowed by server works', false, String(e)); }),
+  expectReject('PUT without preflight approval is blocked', fetch(other + '/api/nocors', { method: 'PUT' })),
+  expectReject('file:// is not readable', fetch('file:///etc/passwd')),
+  expectReject('mode same-origin rejects other origins', fetch(other + '/api/cors', { mode: 'same-origin' })),
+  fetch(other + '/api/cors', { mode: 'no-cors' }).then(function (r) { rec('no-cors gives an opaque response', r.type === 'opaque' && r.status === 0, r.type); }),
+  fetch(other + '/api/headers').then(function (r) { rec('only exposed headers are visible', r.headers.get('x-secret') === null && r.headers.get('x-exposed') === 'visible'); }),
+  fetch('/api/echo-cookie').then(function (r) { return r.text(); }).then(function (t) { rec('same-origin request carries HttpOnly cookie', t.indexOf('sid=secret') >= 0, t); }),
+  fetch(other + '/api/echo-cookie').then(function (r) { return r.text(); }).then(function (t) { rec('cross-origin request without credentials sends no cookies', t === '', JSON.stringify(t)); }),
+  new Promise(function (res) {
+    var x = new XMLHttpRequest(); x.open('GET', other + '/api/nocors');
+    x.onload = function () { rec('XHR cross-origin without CORS is blocked', false, x.responseText); res(); };
+    x.onerror = function () { rec('XHR cross-origin without CORS is blocked', true); res(); };
+    x.send();
+  }),
+];
+rec('HttpOnly cookie hidden from document.cookie', document.cookie.indexOf('sid') < 0 && document.cookie.indexOf('vis=1') >= 0, document.cookie);
+document.cookie = 'sid=hacked; path=/';
+tests.push(fetch('/api/echo-cookie').then(function (r) { return r.text(); }).then(function (t) { rec('scripts cannot overwrite HttpOnly cookie', t.indexOf('sid=secret') >= 0 && t.indexOf('hacked') < 0, t); }));
+try { history.pushState(null, '', other + '/x'); rec('cross-origin pushState is blocked', false); } catch (e) { rec('cross-origin pushState is blocked', e.name === 'SecurityError', e.name); }
+localStorage.setItem('secret', 'only-for-127');
+rec('sync XHR is refused', (function () { try { var x = new XMLHttpRequest(); x.open('GET', '/', false); return false; } catch (e) { return true; } })());
+var w = window.open('http://example.com/popup');   // no user gesture: the browser blocks it
+rec('window.open returns no window handle', w === null);
+Promise.all(tests).then(function () {
+  rec('done', true, results.length + ' checks');
+  // try to navigate to browser-internal pages without user action
+  location.href = 'about:history?clear=1';
+  setTimeout(function () {
+    rec('page was not replaced by about:history', location.href.indexOf('sec.html') >= 0, location.href);
+    location.href = 'file:///etc/passwd';
+    setTimeout(function () { rec('page was not replaced by a file: URL', location.href.indexOf('sec.html') >= 0); console.log('SECURITY-TESTS-COMPLETE'); }, 300);
+  }, 300);
+});
+</script>

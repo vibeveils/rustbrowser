@@ -1,0 +1,4 @@
+<!DOCTYPE html><title>Memory bomb</title><h1>This page allocates without limit</h1>
+<script>
+setTimeout(function () { var a = []; for (;;) a.push(new Array(1e6).fill(1.5)); }, 100);
+</script>

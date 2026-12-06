@@ -1,0 +1,33 @@
+<!DOCTYPE html><title>dom</title>
+<!-- expect:
+created-by-js
+inner <b>bold</b> ok
+count=3
+sel=li2
+closest=UL
+cls=a c d
+data=hello
+title=Changed
+tpl:T1 T2
+frag-ok
+log:selector error SyntaxError
+text-content-ok
+-->
+<body><ul id="list"><li>one</li><li class="x">li2</li><li>three</li></ul><div id="out"></div>
+<template id="t"><span class="t">T1</span><span class="t">T2</span></template>
+<script>
+var out = document.getElementById('out');
+function line(s){ var p = document.createElement('p'); p.textContent = s; out.appendChild(p); }
+var d = document.createElement('div'); d.id='made'; d.appendChild(document.createTextNode('created-by-js')); document.body.appendChild(d);
+var h = document.createElement('div'); h.innerHTML = 'inner <b>bold</b> ok'; line(h.innerHTML.replace(/<\/?b>/g, function(m){return m;}));
+line('count=' + document.querySelectorAll('#list > li').length);
+line('sel=' + document.querySelector('li.x').textContent);
+line('closest=' + document.querySelector('li:nth-child(2)').closest('ul').tagName);
+var el = document.createElement('i'); el.className='a b'; el.classList.add('c','d'); el.classList.remove('b'); line('cls=' + el.className);
+el.dataset.fooBar = 'hello'; line('data=' + el.getAttribute('data-foo-bar'));
+document.title = 'Changed'; line('title=' + document.title);
+var tpl = document.getElementById('t'); var c = tpl.content.cloneNode(true); var names = []; c.querySelectorAll('.t').forEach(function(s){names.push(s.textContent)}); line('tpl:' + names.join(' '));
+var f = document.createDocumentFragment(); f.append('frag', '-ok'); var p = document.createElement('p'); p.appendChild(f); out.appendChild(p);
+try { document.querySelector('a[') } catch (e) { console.log('selector error ' + e.name); }
+document.getElementById('list').firstChild.textContent = 'text-content-ok';
+</script>

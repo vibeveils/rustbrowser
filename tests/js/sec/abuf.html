@@ -1,0 +1,4 @@
+<!DOCTYPE html><title>ArrayBuffer bomb</title><h1>This page allocates ArrayBuffers without limit</h1><p id="o"></p>
+<script>
+setTimeout(function () { var a = [], n = 0; try { for (;;) { a.push(new Uint8Array(64 << 20).fill(1)); n++; } } catch (e) { document.getElementById('o').textContent = 'stopped after ' + n * 64 + ' MB: ' + e.name; } }, 100);
+</script>

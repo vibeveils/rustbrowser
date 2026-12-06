@@ -9,12 +9,14 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod cors;
 mod fetch;
+mod js;
 mod fonts;
 mod media;
 mod paint;
 
-use app::{Action, App, AppEvent, Sink, BAR_H, CONTENT_Y, STATUS_H, TAB_H};
+use app::{Action, App, AppEvent, Sink, ALERT_H, BAR_H, CONTENT_Y, STATUS_H, TAB_H};
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -38,6 +40,7 @@ struct Gui {
     mouse: (f32, f32),
     dragging: bool,
     drag_scrollbar: Option<(f32, f32)>,
+    drag_split: Option<(f32, f32)>,
     clicks: (Instant, u32, (f32, f32)),
     next_anim: Option<Instant>,
 }
@@ -59,6 +62,7 @@ impl Gui {
         let scale = win.scale_factor() as f32;
         app.width = pw as f32 / scale;
         app.height = ph as f32 / scale;
+        app.scale = scale;
         if self.pix.as_ref().map(|p| (p.width(), p.height())) != Some((pw, ph)) {
             self.pix = Pixmap::new(pw, ph);
         }
@@ -128,8 +132,19 @@ impl Gui {
             if button != MouseButton::Left {
                 return;
             }
+            if x >= app.menu_button_x() {
+                app.main_menu();
+                return;
+            }
+            let (bx, by, bw, bh) = app.badge_rect();
+            if x >= bx && x < bx + bw && y >= by && y < by + bh {
+                app.js_menu(bx, by + bh + 4.0);
+                return;
+            }
             let (ax, ..) = app.addr_rect();
             if x >= ax {
+                app.dev_input_focus = false;
+                app.find.focus = false;
                 app.commit_editor();
                 let now = Instant::now();
                 if !app.addr_focus {
@@ -157,7 +172,8 @@ impl Gui {
                         2 => app.reload(),
                         _ => {
                             let ti = app.active;
-                            app.navigate(ti, "about:home", "GET", Vec::new(), String::new(), true, 0.0);
+                            let h = app.home_url();
+                            app.navigate(ti, &h, "GET", Vec::new(), String::new(), true, 0.0);
                         }
                     }
                 }
@@ -168,8 +184,47 @@ impl Gui {
             return;
         }
         app.addr_focus = false;
+        if button == MouseButton::Left && app.find_click(x, y) {
+            return;
+        }
+        app.find.focus = false;
+        // developer tools pane
+        let ph = app.pane_h();
+        if ph > 0.0 {
+            let py = app.pane_y();
+            if y >= py - 2.0 && y < py + app::devtools_ui::SPLIT_H + 1.0 {
+                self.drag_split = Some((y, ph));
+                return;
+            }
+            if y >= py {
+                if button == MouseButton::Left {
+                    let (ix, iy, _, _) = app.input_rect();
+                    if y >= iy {
+                        app.commit_editor();
+                        app.dev_input_focus = true;
+                        let i = app.dev_input.hit("12.5px monospace", x - ix - 28.0);
+                        app.dev_input.cursor = i;
+                        app.dev_input.anchor = i;
+                    } else {
+                        app.dev_input_focus = false;
+                        app.dev_click(x, y);
+                    }
+                }
+                return;
+            }
+        }
+        app.dev_input_focus = false;
+        if app.picking && button == MouseButton::Left {
+            app.inspect_at(x, y);
+            return;
+        }
         // page area
         if app.tabs.is_empty() || app.tab().holding {
+            return;
+        }
+        if app.tab().alert.is_some() && y < CONTENT_Y + ALERT_H {
+            let i = app.active;
+            app.tabs[i].alert = None;
             return;
         }
         // scrollbar
@@ -234,6 +289,37 @@ impl Gui {
     fn on_mouse_move(&mut self) -> CursorIcon {
         let Some(app) = self.app.as_mut() else { return CursorIcon::Default };
         let (x, y) = self.mouse;
+        if let Some((y0, h0)) = self.drag_split {
+            app.dev_h = h0 - (y - y0);
+            let i = app.active;
+            app.tabs[i].needs_layout = true;
+            return CursorIcon::RowResize;
+        }
+        app.dev_hover = -1;
+        let ph = app.pane_h();
+        if ph > 0.0 && y >= app.pane_y() - 2.0 && y < app.height - STATUS_H {
+            let py = app.pane_y();
+            if y < py + app::devtools_ui::SPLIT_H + 1.0 {
+                return CursorIcon::RowResize;
+            }
+            if y >= app.input_rect().1 {
+                return CursorIcon::Text;
+            }
+            return match app.dev_link_at(x, y) {
+                Some(l) => {
+                    if let Some(n) = l.strip_prefix("devtools:select/").and_then(|n| n.parse::<i64>().ok()) {
+                        app.dev_hover = n;
+                    }
+                    CursorIcon::Pointer
+                }
+                None => CursorIcon::Default,
+            };
+        }
+        if app.picking && y >= CONTENT_Y && y < app.height - STATUS_H - ph {
+            let (dx, dy) = app.doc_point(x, y);
+            app.dev_hover = app.engine.node_at(dx, dy);
+            return CursorIcon::Crosshair;
+        }
         if let Some((y0, s0)) = self.drag_scrollbar {
             let vh = app.view_h();
             let ratio = app.tab().doc_h / vh;
@@ -281,6 +367,109 @@ impl Gui {
             Key::Character(c) => c.to_lowercase(),
             _ => String::new(),
         };
+        if matches!(key, Key::Named(NamedKey::Escape)) && app.menu.is_some() {
+            app.menu = None;
+            return;
+        }
+        // find in page
+        match (&key, ch.as_str()) {
+            (_, "f") if ctrl && !shift => {
+                app.open_find();
+                return;
+            }
+            (Key::Named(NamedKey::F3), _) => {
+                if !app.find.open {
+                    app.open_find();
+                } else {
+                    app.find_step(if shift { -1 } else { 1 });
+                }
+                return;
+            }
+            (_, "g") if ctrl && app.find.open => {
+                app.find_step(if shift { -1 } else { 1 });
+                return;
+            }
+            (_, ",") if ctrl => {
+                app.run_action(Action::Settings);
+                return;
+            }
+            (_, "s") if ctrl && !shift => {
+                app.run_action(Action::SavePage);
+                return;
+            }
+            _ => {}
+        }
+        if app.find.open && app.find.focus {
+            match &key {
+                Key::Named(NamedKey::Enter) => app.find_step(if shift { -1 } else { 1 }),
+                Key::Named(NamedKey::Escape) => app.close_find(),
+                _ => {
+                    let before = app.find.field.text.clone();
+                    if edit_field(&mut app.find.field, &key, text.as_deref(), ctrl, shift, false) == EditResult::Copy {
+                        let s = app.find.field.selected().to_string();
+                        app.copy(&s);
+                    } else if ctrl && ch == "v" {
+                        let p = app.paste();
+                        app.find.field.insert(p.lines().next().unwrap_or(""));
+                    }
+                    if app.find.field.text != before {
+                        app.find_changed();
+                    }
+                }
+            }
+            return;
+        }
+        if app.find.open && matches!(key, Key::Named(NamedKey::Escape)) && app.menu.is_none() && !app.picking {
+            app.close_find();
+            return;
+        }
+        // developer tools and script controls
+        match (&key, ch.as_str()) {
+            (Key::Named(NamedKey::F12), _) => {
+                app.toggle_devtools("");
+                return;
+            }
+            (Key::Named(NamedKey::F8), _) => {
+                app.toggle_pause();
+                return;
+            }
+            (_, "i") if ctrl && shift => {
+                app.toggle_devtools("");
+                return;
+            }
+            (_, "j") if ctrl && shift => {
+                app.open_devtools("console");
+                return;
+            }
+            (_, "c") if ctrl && shift => {
+                app.open_devtools("");
+                app.picking = !app.picking;
+                return;
+            }
+            (Key::Named(NamedKey::Escape), _) if app.picking => {
+                app.picking = false;
+                return;
+            }
+            _ => {}
+        }
+        if app.dev_input_focus {
+            match &key {
+                Key::Named(NamedKey::Enter) if !shift => app.dev_submit(),
+                Key::Named(NamedKey::ArrowUp) => app.dev_history_step(-1),
+                Key::Named(NamedKey::ArrowDown) => app.dev_history_step(1),
+                Key::Named(NamedKey::Escape) => app.dev_input_focus = false,
+                _ => {
+                    if edit_field(&mut app.dev_input, &key, text.as_deref(), ctrl, shift, false) == EditResult::Copy {
+                        let s = app.dev_input.selected().to_string();
+                        app.copy(&s);
+                    } else if ctrl && ch == "v" {
+                        let p = app.paste();
+                        app.dev_input.insert(p.lines().collect::<Vec<_>>().join(" ").as_str());
+                    }
+                }
+            }
+            return;
+        }
         if ctrl || alt {
             let handled = match (ch.as_str(), &key) {
                 ("t", _) => {
@@ -387,16 +576,23 @@ impl Gui {
             return;
         }
         // ---- in-page form field
-        if let Some(ed) = app.editor.as_mut() {
+        if let Some(ed) = app.editor.as_ref() {
             let multi = ed.kind == "textarea";
+            let node = ed.node;
+            let before = ed.field.text.clone();
+            // the page's scripts see the key first (keydown listeners)
+            let sent = dom_key(&key).map(|k| app.js_key(&k, node as i64)).unwrap_or(false);
             match &key {
                 Key::Named(NamedKey::Enter) if !multi => {
-                    let node = ed.node;
-                    app.submit(node);
+                    // with scripts, the runtime performs implicit submission
+                    if !sent {
+                        app.submit(node);
+                    }
                 }
                 Key::Named(NamedKey::Escape) => app.commit_editor(),
                 Key::Named(NamedKey::Tab) => app.commit_editor(),
                 _ => {
+                    let ed = app.editor.as_mut().unwrap();
                     let r = edit_field(&mut ed.field, &key, text.as_deref(), ctrl, shift, multi);
                     if r == EditResult::Copy && ed.kind != "password" {
                         let s = ed.field.selected().to_string();
@@ -407,9 +603,16 @@ impl Gui {
                             ed.field.insert(if multi { &p } else { p.lines().next().unwrap_or("") });
                         }
                     }
+                    if app.editor.as_ref().map(|e| e.field.text != before).unwrap_or(false) {
+                        app.editor_changed();
+                    }
                 }
             }
             return;
+        }
+        // page keys go to the page's scripts too (browser shortcuts were handled above)
+        if let Some(k) = dom_key(&key) {
+            app.js_key(&k, -1);
         }
         // ---- page
         let vh = app.view_h();
@@ -437,6 +640,44 @@ impl Gui {
             _ => {}
         }
     }
+}
+
+/// DOM `KeyboardEvent.key` for a winit key.
+fn dom_key(key: &Key) -> Option<String> {
+    Some(match key {
+        Key::Character(c) => c.to_string(),
+        Key::Named(n) => match n {
+            NamedKey::Enter => "Enter",
+            NamedKey::Tab => "Tab",
+            NamedKey::Space => " ",
+            NamedKey::Escape => "Escape",
+            NamedKey::Backspace => "Backspace",
+            NamedKey::Delete => "Delete",
+            NamedKey::ArrowLeft => "ArrowLeft",
+            NamedKey::ArrowRight => "ArrowRight",
+            NamedKey::ArrowUp => "ArrowUp",
+            NamedKey::ArrowDown => "ArrowDown",
+            NamedKey::Home => "Home",
+            NamedKey::End => "End",
+            NamedKey::PageUp => "PageUp",
+            NamedKey::PageDown => "PageDown",
+            NamedKey::Insert => "Insert",
+            NamedKey::F1 => "F1",
+            NamedKey::F2 => "F2",
+            NamedKey::F3 => "F3",
+            NamedKey::F4 => "F4",
+            NamedKey::F6 => "F6",
+            NamedKey::F7 => "F7",
+            NamedKey::F8 => "F8",
+            NamedKey::F9 => "F9",
+            NamedKey::F10 => "F10",
+            NamedKey::F11 => "F11",
+            NamedKey::F12 => "F12",
+            _ => return None,
+        }
+        .to_string(),
+        _ => return None,
+    })
 }
 
 #[derive(PartialEq)]
@@ -493,7 +734,7 @@ impl ApplicationHandler<AppEvent> for Gui {
             let _ = proxy.send_event(e);
         });
         let mut app = App::new(sink, size.width as f32 / scale, size.height as f32 / scale);
-        app.dark = win.theme() == Some(Theme::Dark);
+        app.system_dark = win.theme() == Some(Theme::Dark);
         app.restore_session(self.start_url.take());
         self.app = Some(app);
         self.window = Some(win);
@@ -558,12 +799,18 @@ impl ApplicationHandler<AppEvent> for Gui {
             }
             WindowEvent::ThemeChanged(t) => {
                 if let Some(app) = self.app.as_mut() {
-                    app.dark = t == Theme::Dark;
+                    app.system_dark = t == Theme::Dark;
+                    app.apply_theme();
                     app.relayout();
                 }
                 self.redraw();
             }
-            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::ModifiersChanged(m) => {
+                self.mods = m.state();
+                if let Some(app) = self.app.as_mut() {
+                    app.mods = (self.mods.control_key(), self.mods.shift_key(), self.mods.alt_key(), self.mods.super_key());
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let s = self.scale();
                 self.mouse = (position.x as f32 / s, position.y as f32 / s);
@@ -574,7 +821,8 @@ impl ApplicationHandler<AppEvent> for Gui {
                 }
                 let after = self.app.as_ref().map(|a| (a.hover_link.clone(), a.sel.focus));
                 let relayout = self.app.as_ref().map(|a| !a.tabs.is_empty() && a.tab().scroll >= 0.0).unwrap_or(false);
-                if before != after || self.dragging || self.drag_scrollbar.is_some() || relayout {
+                let dev = self.app.as_ref().map(|a| a.pane_h() > 0.0 || a.picking).unwrap_or(false);
+                if before != after || self.dragging || self.drag_scrollbar.is_some() || self.drag_split.is_some() || relayout || dev {
                     self.redraw();
                 }
             }
@@ -590,6 +838,7 @@ impl ApplicationHandler<AppEvent> for Gui {
                     ElementState::Released => {
                         self.dragging = false;
                         self.drag_scrollbar = None;
+                        self.drag_split = None;
                     }
                 }
                 self.redraw();
@@ -603,7 +852,9 @@ impl ApplicationHandler<AppEvent> for Gui {
                         MouseScrollDelta::LineDelta(_, y) => -y * 48.0,
                         MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / self.window.as_ref().map(|w| w.scale_factor() as f32).unwrap_or(1.0),
                     };
-                    if self.mouse.1 < TAB_H {
+                    if app.pane_h() > 0.0 && self.mouse.1 >= app.pane_y() {
+                        app.dev_scroll_by(dy);
+                    } else if self.mouse.1 < TAB_H {
                         let n = app.tabs.len();
                         let i = if dy > 0.0 { (app.active + 1).min(n - 1) } else { app.active.saturating_sub(1) };
                         app.switch_tab(i);
@@ -632,11 +883,14 @@ impl ApplicationHandler<AppEvent> for Gui {
             _ => {}
         }
         let _ = BAR_H;
+        if self.app.as_ref().map(|a| a.quit).unwrap_or(false) {
+            el.exit();
+        }
     }
 }
 
 /// Headless mode: load a page and write a screenshot of the whole window.
-fn screenshot(out: &str, url: &str, w: f32, h: f32, scale: f32, dark: bool, wait_ms: u64) -> Result<(), String> {
+fn screenshot(out: &str, url: &str, w: f32, h: f32, scale: f32, dark: bool, wait_ms: u64, settle_ms: u64, devtools: Option<String>) -> Result<(), String> {
     let (tx, rx) = std::sync::mpsc::channel::<AppEvent>();
     let tx = std::sync::Mutex::new(tx);
     let sink: Sink = Arc::new(move |e| {
@@ -647,18 +901,44 @@ fn screenshot(out: &str, url: &str, w: f32, h: f32, scale: f32, dark: bool, wait
     app.dark = dark;
     app.open_tab(url, true);
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    // load, then let scripts settle (no events for 400 ms)
+    let mut quiet_since = Instant::now();
+    let started = Instant::now();
     loop {
         let next = app.poll_timers();
         app.ensure_layout();
-        if !app.busy() || Instant::now() > deadline {
+        let now = Instant::now();
+        if now > deadline || (!app.busy() && now.duration_since(quiet_since) > Duration::from_millis(400) && now.duration_since(started) > Duration::from_millis(settle_ms)) {
             break;
         }
         let wait = next.map(|n| n.saturating_duration_since(Instant::now())).unwrap_or(Duration::from_millis(50)).min(Duration::from_millis(50));
         if let Ok(e) = rx.recv_timeout(wait) {
             app.handle(e);
+            quiet_since = Instant::now();
         }
     }
     app.tabs[0].holding = false;
+    if let Some(p) = devtools {
+        let (panel, cmds) = p.split_once(',').unwrap_or((p.as_str(), ""));
+        app.open_devtools(panel);
+        app.relayout();
+        for c in cmds.split(',').filter(|c| !c.is_empty()) {
+            if let Some(code) = c.strip_prefix("eval:") {
+                app.dev_eval_code(code, true);
+            } else {
+                app.dev_command(c);
+            }
+        }
+        // let console evaluations come back
+        let until = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < until {
+            app.poll_timers();
+            if let Ok(e) = rx.recv_timeout(Duration::from_millis(30)) {
+                app.handle(e);
+            }
+        }
+        app.dev_refresh();
+    }
     let mut pix = Pixmap::new((w * scale) as u32, (h * scale) as u32).ok_or("bad size")?;
     app.relayout();
     app.render(&mut pix, scale);
@@ -670,7 +950,7 @@ fn screenshot(out: &str, url: &str, w: f32, h: f32, scale: f32, dark: bool, wait
 fn usage() -> ! {
     eprintln!(
         "rwb — a lightweight web browser written from scratch in Rust\n\n\
-         usage: rwb [URL]\n       rwb --screenshot out.png [--size 1200x860] [--scale 1] [--dark] [--wait ms] URL\n\n\
+         usage: rwb [URL]\n       rwb --screenshot out.png [--size 1200x860] [--scale 1] [--dark] [--wait ms] [--settle ms] [--devtools PANEL[,command…]] URL\n\n\
          Tabs and history are saved in {}",
         app::config_dir().display()
     );
@@ -680,7 +960,8 @@ fn usage() -> ! {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut shot = None;
-    let (mut w, mut h, mut scale, mut dark, mut wait) = (1200.0, 860.0, 1.0, false, 15000u64);
+    let (mut w, mut h, mut scale, mut dark, mut wait, mut settle) = (1200.0, 860.0, 1.0, false, 15000u64, 0u64);
+    let mut devtools = None;
     let mut url = None;
     let mut i = 0;
     while i < args.len() {
@@ -699,6 +980,8 @@ fn main() {
             }
             "--scale" => scale = next().parse().unwrap_or_else(|_| usage()),
             "--wait" => wait = next().parse().unwrap_or_else(|_| usage()),
+            "--settle" => settle = next().parse().unwrap_or_else(|_| usage()),
+            "--devtools" => devtools = Some(next()),
             "--dark" => dark = true,
             "-h" | "--help" => usage(),
             "--version" => {
@@ -711,7 +994,7 @@ fn main() {
     }
     if let Some(out) = shot {
         let u = url.unwrap_or_else(|| "about:home".into());
-        if let Err(e) = screenshot(&out, &u, w, h, scale, dark, wait) {
+        if let Err(e) = screenshot(&out, &u, w, h, scale, dark, wait.max(settle + 1000), settle, devtools) {
             eprintln!("rwb: {}", e);
             std::process::exit(1);
         }
@@ -735,6 +1018,7 @@ fn main() {
         mouse: (0.0, 0.0),
         dragging: false,
         drag_scrollbar: None,
+        drag_split: None,
         clicks: (Instant::now(), 0, (0.0, 0.0)),
         next_anim: None,
     };

@@ -1,0 +1,6 @@
+<!DOCTYPE html><title>Isolation</title><p id="o"></p>
+<script>
+var v = localStorage.getItem('secret');
+document.getElementById('o').textContent = 'other origin sees localStorage: ' + v;
+console.log(v === null ? 'PASS localStorage is partitioned by origin' : 'FAIL localStorage leaked: ' + v);
+</script>

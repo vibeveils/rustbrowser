@@ -14,6 +14,17 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_skia::Pixmap;
+use std::collections::BTreeMap;
+
+#[path = "scripting.rs"]
+mod scripting;
+#[path = "devtools_ui.rs"]
+pub mod devtools_ui;
+#[path = "find.rs"]
+pub mod find;
+#[path = "settings.rs"]
+pub mod settings;
+pub use devtools_ui::JsState;
 
 pub static FONTS: OnceLock<Mutex<Fonts>> = OnceLock::new();
 pub fn fonts() -> std::sync::MutexGuard<'static, Fonts> {
@@ -25,6 +36,7 @@ pub const TAB_H: f32 = 36.0;
 pub const BAR_H: f32 = 44.0;
 pub const STATUS_H: f32 = 22.0;
 pub const CONTENT_Y: f32 = TAB_H + BAR_H;
+pub const ALERT_H: f32 = 30.0;
 const SCROLLBAR_W: f32 = 10.0;
 const UI_FONT: &str = "13px system-ui";
 const ADDR_FONT: &str = "13px monospace";
@@ -37,6 +49,17 @@ pub enum AppEvent {
     Img { tab: u32, load: u64, url: String, res: Result<media::DecodeResult, String> },
     Font { tab: u32, load: u64, family: String, weight: String, style: String, res: Result<Vec<u8>, String> },
     Timer { tab: u32, load: u64, font_block: bool },
+    /// a message from a page's JS runtime
+    Js { tab: u32, load: u64, msg: String },
+    /// a page's JS runtime was stopped (time or memory limit)
+    JsDead { tab: u32, load: u64, reason: String },
+    /// a reply for a page's JS runtime, produced on a worker thread
+    ToJs { tab: u32, load: u64, msg: String },
+    FetchDone { tab: u32 },
+    /// a finished request, for the developer tools' network panel
+    Net { tab: u32, doc: u64, entry: Value },
+    /// source of an external script (developer tools' sources panel)
+    ScriptSrc { tab: u32, doc: u64, url: String, text: String },
 }
 
 pub type Sink = Arc<dyn Fn(AppEvent) + Send + Sync>;
@@ -46,6 +69,10 @@ pub struct HistEntry {
     pub url: String,
     pub title: String,
     pub scroll: f32,
+    /// history.state (JSON) for entries made by pushState
+    pub state: Option<String>,
+    /// which document created the entry (0 = not loaded in this session)
+    pub doc: u64,
 }
 
 pub struct Tab {
@@ -69,11 +96,33 @@ pub struct Tab {
     pub bg: Color,
     pub images: HashMap<String, ImageEntry>,
     pub status: String,
-    needs_layout: bool,
+    pub needs_layout: bool,
     needs_load: bool,
     pub layout_ms: f32,
     http_status: u16,
     fragment: String,
+    /// the page's JavaScript runtime (None: no scripts, disabled, or stopped)
+    js: Option<crate::js::JsPage>,
+    js_ready: bool,
+    hold_over: bool,
+    js_inflight: usize,
+    /// load id of the current document
+    doc_id: u64,
+    pub console: Vec<String>,
+    pub alert: Option<String>,
+    hover_node: i64,
+    session_storage: HashMap<String, BTreeMap<String, String>>,
+    referrer: String,
+    js_stopped: Option<String>,
+    pub dev_open: bool,
+    dev_scroll: f32,
+    dev_doc_h: f32,
+    dev_dirty: bool,
+    dev_reveal: bool,
+    dev_follow_end: bool,
+    network: Vec<Value>,
+    scripts: Vec<(String, String)>,
+    nav_start: Instant,
 }
 
 impl Tab {
@@ -104,6 +153,26 @@ impl Tab {
             layout_ms: 0.0,
             http_status: 0,
             fragment: String::new(),
+            js: None,
+            js_ready: true,
+            hold_over: false,
+            js_inflight: 0,
+            doc_id: 0,
+            console: Vec::new(),
+            alert: None,
+            hover_node: -1,
+            session_storage: HashMap::new(),
+            referrer: String::new(),
+            js_stopped: None,
+            dev_open: false,
+            dev_scroll: 0.0,
+            dev_doc_h: 0.0,
+            dev_dirty: true,
+            dev_reveal: false,
+            dev_follow_end: false,
+            network: Vec::new(),
+            scripts: Vec::new(),
+            nav_start: Instant::now(),
         }
     }
 }
@@ -218,6 +287,20 @@ pub enum Action {
     NewTab,
     CloseTab(usize),
     SelectOption(usize, String),
+    Console,
+    ToggleJs,
+    PauseJs,
+    ResumeJs,
+    StopJs,
+    BlockSite,
+    UnblockSite,
+    Devtools(String),
+    Inspect(f32, f32),
+    Find,
+    Pick,
+    Shortcuts,
+    Settings,
+    Quit,
 }
 
 pub struct Menu {
@@ -266,6 +349,36 @@ pub struct App {
     pub timers_fired: bool,
     clipboard: Option<arboard::Clipboard>,
     pub relay_note: String,
+    pub js_enabled: bool,
+    local_storage: HashMap<String, BTreeMap<String, String>>,
+    storage_dirty: bool,
+    pub last_input: Instant,
+    pub popup_used: bool,
+    js_seq: u64,
+    /// keyboard modifiers (ctrl, shift, alt, meta)
+    pub mods: (bool, bool, bool, bool),
+    pub scale: f32,
+    /// sites (origins) where JavaScript is blocked
+    js_blocked: std::collections::BTreeSet<String>,
+    eval_seq: u64,
+    // developer tools
+    pub dev_h: f32,
+    pub dev_input: TextField,
+    pub dev_input_focus: bool,
+    dev_history: Vec<String>,
+    dev_hist_idx: usize,
+    pub picking: bool,
+    pub dev_hover: i64,
+    dev_last: Instant,
+    engine_panel_is_console: bool,
+    pub find: find::Find,
+    /// set by the Quit menu item; the window loop exits
+    pub quit: bool,
+    pub settings: settings::Settings,
+    /// secret for this session's about:settings forms
+    settings_token: String,
+    /// the operating system's dark-mode preference
+    pub system_dark: bool,
 }
 
 fn now_ms() -> u64 {
@@ -358,6 +471,38 @@ impl App {
             timers_fired: false,
             clipboard: None,
             relay_note: "HTTP(S): engine → TCP/TLS (native)".into(),
+            js_enabled: std::fs::read(config_dir().join("settings.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).map(|v| v["javascript"] != false).unwrap_or(true),
+            local_storage: std::fs::read(config_dir().join("storage.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
+            storage_dirty: false,
+            last_input: Instant::now() - Duration::from_secs(60),
+            popup_used: false,
+            js_seq: 0,
+            mods: (false, false, false, false),
+            scale: 1.0,
+            js_blocked: std::fs::read(config_dir().join("settings.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| v["blocked"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()))
+                .unwrap_or_default(),
+            eval_seq: 0,
+            dev_h: 320.0,
+            dev_input: TextField::default(),
+            dev_input_focus: false,
+            dev_history: Vec::new(),
+            dev_hist_idx: 0,
+            picking: false,
+            dev_hover: -1,
+            dev_last: Instant::now(),
+            engine_panel_is_console: false,
+            find: find::Find::default(),
+            quit: false,
+            settings: std::fs::read(config_dir().join("settings.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).map(|v| settings::Settings::load(&v)).unwrap_or_default(),
+            settings_token: {
+                let mut b = [0u8; 16];
+                let _ = getrandom::getrandom(&mut b);
+                b.iter().map(|x| format!("{:02x}", x)).collect()
+            },
+            system_dark: false,
         }
     }
 
@@ -371,19 +516,20 @@ impl App {
         self.engine.select_tab(id);
     }
     pub fn view_h(&self) -> f32 {
-        (self.height - CONTENT_Y - STATUS_H).max(1.0)
+        (self.height - CONTENT_Y - STATUS_H - self.pane_h()).max(1.0)
     }
 
     // ---------------------------------------------------------------- session
 
     pub fn restore_session(&mut self, extra: Option<String>) {
-        let s = std::fs::read(config_dir().join("session.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        self.apply_theme();
+        let s = if self.settings.startup == "home" { None } else { std::fs::read(config_dir().join("session.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) };
         if let Some(s) = s {
             if let Some(list) = s["tabs"].as_array() {
                 for t in list {
                     let hist: Vec<HistEntry> = t["hist"]
                         .as_array()
-                        .map(|h| h.iter().map(|e| HistEntry { url: e["url"].as_str().unwrap_or("about:blank").into(), title: e["title"].as_str().unwrap_or("").into(), scroll: e["scroll"].as_f64().unwrap_or(0.0) as f32 }).collect())
+                        .map(|h| h.iter().map(|e| HistEntry { url: e["url"].as_str().unwrap_or("about:blank").into(), title: e["title"].as_str().unwrap_or("").into(), scroll: e["scroll"].as_f64().unwrap_or(0.0) as f32, state: e["state"].as_str().map(|s| s.to_string()), doc: 0 }).collect())
                         .unwrap_or_default();
                     if hist.is_empty() {
                         continue;
@@ -405,7 +551,8 @@ impl App {
         if let Some(u) = extra {
             self.open_tab(&u, true);
         } else if self.tabs.is_empty() {
-            self.open_tab("about:home", true);
+            let h = self.home_url();
+            self.open_tab(&h, true);
         } else {
             let a = self.active;
             self.active = usize::MAX;
@@ -419,18 +566,24 @@ impl App {
             .tabs
             .iter()
             .map(|t| {
-                let hist: Vec<Value> = t.hist.iter().enumerate().map(|(i, e)| json!({"url": e.url, "title": e.title, "scroll": if i == t.idx { t.scroll } else { e.scroll }})).collect();
+                let hist: Vec<Value> = t.hist.iter().enumerate().map(|(i, e)| json!({"url": e.url, "title": e.title, "scroll": if i == t.idx { t.scroll } else { e.scroll }, "state": e.state})).collect();
                 json!({"hist": hist, "idx": t.idx})
             })
             .collect();
         let _ = std::fs::write(config_dir().join("session.json"), json!({"active": self.active, "tabs": tabs}).to_string());
         let hist: Vec<Value> = self.history.iter().map(|(u, t, ts)| json!({"url": u, "title": t, "t": ts})).collect();
         let _ = std::fs::write(config_dir().join("history.json"), Value::Array(hist).to_string());
+        if self.storage_dirty {
+            self.local_storage.retain(|_, m| !m.is_empty());
+            let _ = std::fs::write(config_dir().join("storage.json"), serde_json::to_string(&self.local_storage).unwrap_or_default());
+            self.storage_dirty = false;
+        }
+        let _ = std::fs::write(config_dir().join("settings.json"), json!({"javascript": self.js_enabled, "blocked": self.js_blocked, "theme": self.settings.theme, "startup": self.settings.startup, "home": self.settings.home}).to_string());
         self.session_dirty = false;
     }
 
     fn record_visit(&mut self, url: &str, title: &str) {
-        if url.starts_with("about:blank") || url.starts_with("about:history") || url.starts_with("view-source:") {
+        if url.starts_with("about:blank") || url.starts_with("about:history") || url.starts_with("about:settings") || url.starts_with("view-source:") {
             return;
         }
         if let Some(last) = self.history.last_mut() {
@@ -529,6 +682,9 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
             "demo" => builtin_page("demo-page"),
             "tables" => builtin_page("tables-page"),
             "history" => Some(self.history_page(&submitted)),
+            "console" => Some(self.console_page(query)),
+            "shortcuts" => Some(self.shortcuts_page()),
+            "settings" => Some(self.settings_page(&submitted)),
             "tabs" => Some(format!("<!DOCTYPE html><title>Tabs</title><ul>{}</ul>", self.tabs.iter().map(|t| format!("<li><a href=\"{}\">{}</a></li>", esc(&t.url), esc(&t.title))).collect::<String>())),
             "forms" => {
                 let mut page = builtin_page("forms-page")?;
@@ -631,10 +787,13 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
                         if push {
                             self.push_hist(ti, &href, &title);
                         }
-                        self.tabs[ti].url = href.clone();
+                        let old = std::mem::replace(&mut self.tabs[ti].url, href.clone());
                         if ti == self.active {
                             self.addr.set(&href);
                             self.scroll_to_fragment(&frag);
+                        }
+                        if old != href {
+                            self.js_send(ti, json!({"type": "hashchange", "url": href}).to_string());
                         }
                         return;
                     }
@@ -643,6 +802,7 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
         }
         let tab = &mut self.tabs[ti];
         tab.load += 1;
+        tab.nav_start = Instant::now();
         tab.loading = true;
         tab.status = format!("Loading {} …", target);
         let (id, load) = (tab.id, tab.load);
@@ -653,7 +813,7 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
         }
         if target.starts_with("about:") {
             let res = match self.about_page(&target, method, &body) {
-                Some(html) => Ok(Response { status: 200, content_type: "text/html; charset=utf-8".into(), final_url: target.clone(), body: html.into_bytes() }),
+                Some(html) => Ok(Response { status: 200, content_type: "text/html; charset=utf-8".into(), final_url: if target.starts_with("about:settings?") { "about:settings".into() } else { target.clone() }, body: html.into_bytes() }),
                 None => Err("Unknown about: page".to_string()),
             };
             self.on_doc(id, load, res, view_source, push, scroll, url);
@@ -675,7 +835,8 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
         if !t.hist.is_empty() {
             t.hist.truncate(t.idx + 1);
         }
-        t.hist.push(HistEntry { url: url.into(), title: title.into(), scroll: 0.0 });
+        let doc = t.doc_id;
+        t.hist.push(HistEntry { url: url.into(), title: title.into(), scroll: 0.0, state: None, doc });
         if t.hist.len() > 100 {
             t.hist.remove(0);
         }
@@ -684,16 +845,7 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
 
     pub fn go(&mut self, delta: i32) {
         let ti = self.active;
-        let t = &mut self.tabs[ti];
-        let i = t.idx as i32 + delta;
-        if i < 0 || i as usize >= t.hist.len() {
-            return;
-        }
-        let cur = t.idx;
-        t.hist[cur].scroll = t.scroll;
-        t.idx = i as usize;
-        let e = t.hist[t.idx].clone();
-        self.navigate(ti, &e.url, "GET", Vec::new(), String::new(), false, e.scroll);
+        self.go_tab(ti, delta);
     }
 
     pub fn can_go(&self, delta: i32) -> bool {
@@ -745,8 +897,11 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
             }
         };
         let doc_url = if view_source { format!("view-source:{}", final_url) } else { final_url.clone() };
+        let body_len = body.len();
+        let nav_error = if status == 0 { "network error" } else { "" };
         self.select(id);
         self.engine.set_body(body, &ct);
+        self.engine.scripting = self.js_allowed(&final_url) && !view_source && scripting::scriptable(&final_url);
         let info: Value = serde_json::from_str(&self.engine.load_document(&doc_url)).unwrap_or(Value::Null);
         if let Some(i) = self.tab_idx(self.tabs[self.active].id) {
             let aid = self.tabs[i].id;
@@ -768,20 +923,34 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
             t.css_done = false;
             t.fonts_pending = 0;
             t.font_block_over = false;
+            t.hold_over = false;
             t.images_pending = 0;
             t.http_status = status;
             t.fragment = engine::url::Url::parse(&shown).ok().and_then(|u| u.fragment).unwrap_or_default();
+            t.referrer = if push { t.hist.get(t.idx).map(|e| e.url.clone()).filter(|u| u.starts_with("http")).unwrap_or_default() } else { t.referrer.clone() };
+            t.doc_id = load;
+            t.js = None;
+            t.js_stopped = None;
+            t.console.clear();
+            t.alert = None;
+            t.network.clear();
+            t.scripts.clear();
+            t.dev_dirty = true;
+            t.dev_scroll = 0.0;
+            t.network.push(json!({"url": shown, "method": "GET", "status": status, "type": "document", "size": body_len, "ms": t.nav_start.elapsed().as_millis() as u64, "initiator": "navigation", "error": nav_error}));
         }
+        self.engine.devtools_reset();
         if push {
             self.push_hist(ti, &shown, &title);
         } else {
             let t = &mut self.tabs[ti];
             if t.hist.is_empty() {
-                t.hist.push(HistEntry { url: shown.clone(), title: title.clone(), scroll });
+                t.hist.push(HistEntry { url: shown.clone(), title: title.clone(), scroll, state: None, doc: load });
                 t.idx = 0;
             } else {
                 let i = t.idx.min(t.hist.len() - 1);
-                t.hist[i] = HistEntry { url: shown.clone(), title: title.clone(), scroll };
+                let state = if t.hist[i].url == shown { t.hist[i].state.clone() } else { None };
+                t.hist[i] = HistEntry { url: shown.clone(), title: title.clone(), scroll, state, doc: load };
             }
         }
         self.record_visit(&shown, &title);
@@ -789,6 +958,9 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
             self.addr.set(&shown);
             self.sel = Selection::default();
             self.hover_link.clear();
+        }
+        if !view_source {
+            self.start_js(ti);
         }
         // sub-resources
         let empty = vec![];
@@ -815,8 +987,11 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
 
     fn fetch_css(&self, id: u32, load: u64, slot: usize, url: String) {
         let (sink, jar) = (self.sink.clone(), self.jar.clone());
+        let doc = self.tab_idx(id).map(|i| self.tabs[i].doc_id).unwrap_or(0);
         std::thread::spawn(move || {
+            let t0 = Instant::now();
             let res = fetch::fetch(&url, "GET", &[], "", &jar);
+            sink(AppEvent::Net { tab: id, doc, entry: net_entry(&url, "GET", "stylesheet", &res, t0) });
             sink(AppEvent::Css { tab: id, load, slot, res });
         });
     }
@@ -824,10 +999,13 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
     fn fetch_image(&mut self, ti: usize, url: String) {
         let t = &mut self.tabs[ti];
         t.images_pending += 1;
-        let (id, load) = (t.id, t.load);
+        let (id, load, doc) = (t.id, t.load, t.doc_id);
         let (sink, jar) = (self.sink.clone(), self.jar.clone());
         std::thread::spawn(move || {
-            let res = fetch::fetch(&url, "GET", &[], "", &jar).and_then(|r| {
+            let t0 = Instant::now();
+            let raw = fetch::fetch(&url, "GET", &[], "", &jar);
+            sink(AppEvent::Net { tab: id, doc, entry: net_entry(&url, "GET", "image", &raw, t0) });
+            let res = raw.and_then(|r| {
                 if r.status >= 400 {
                     return Err(format!("HTTP {}", r.status));
                 }
@@ -857,7 +1035,7 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
         }
         let t = &mut self.tabs[ti];
         t.css_pending = t.css_pending.saturating_sub(1);
-        if t.css_pending == 0 && !t.css_done {
+        if t.css_pending == 0 {
             self.css_complete(ti);
         }
         let aid = self.tabs[self.active].id;
@@ -888,8 +1066,12 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
                     self.tabs[ti].fonts_pending += 1;
                     let (sink, jar) = (self.sink.clone(), self.jar.clone());
                     let (family, weight, style) = (f["family"].as_str().unwrap_or("").to_string(), f["weight"].as_str().unwrap_or("").to_string(), f["style"].as_str().unwrap_or("").to_string());
+                    let doc = self.tabs[ti].doc_id;
                     std::thread::spawn(move || {
-                        let res = fetch::fetch(&u, "GET", &[], "", &jar).and_then(|r| if r.status < 400 { Ok(r.body) } else { Err(format!("HTTP {}", r.status)) });
+                        let t0 = Instant::now();
+                        let raw = fetch::fetch(&u, "GET", &[], "", &jar);
+                        sink(AppEvent::Net { tab: id, doc, entry: net_entry(&u, "GET", "font", &raw, t0) });
+                        let res = raw.and_then(|r| if r.status < 400 { Ok(r.body) } else { Err(format!("HTTP {}", r.status)) });
                         sink(AppEvent::Font { tab: id, load, family, weight, style, res });
                     });
                 }
@@ -910,7 +1092,7 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
 
     fn maybe_release(&mut self, ti: usize) {
         let t = &mut self.tabs[ti];
-        if t.holding && t.css_done && (t.fonts_pending == 0 || t.font_block_over) {
+        if t.holding && t.css_done && (t.fonts_pending == 0 || t.font_block_over) && (t.js_ready || t.js.is_none() || t.font_block_over && t.css_pending == 0 && t.hold_over) {
             t.holding = false;
             t.needs_layout = true;
             t.scroll = t.pending_scroll;
@@ -927,6 +1109,10 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
         let t = &mut self.tabs[ti];
         if t.loading && !t.holding && t.css_pending == 0 && t.fonts_pending == 0 && t.images_pending == 0 {
             t.loading = false;
+            if t.js.is_some() {
+                self.js_send(ti, "{\"type\":\"images\",\"list\":[],\"all\":true}".into());
+            }
+            let t = &mut self.tabs[ti];
             t.status = if t.http_status >= 400 { format!("HTTP {}", t.http_status) } else { "Done".into() };
         } else if t.loading && !t.holding {
             t.status = "Loading images…".into();
@@ -939,6 +1125,10 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
             _ => return,
         };
         self.select(id);
+        let note = match &res {
+            Ok(d) => json!([url, true, d.w, d.h]),
+            Err(_) => json!([url, false, 0, 0]),
+        };
         let state = match res {
             Ok(d) => {
                 let st = if d.ratio_only { ImgState::RatioOnly(d.w, d.h) } else { ImgState::Loaded(d.w.max(1.0), d.h.max(1.0)) };
@@ -953,6 +1143,8 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
         let t = &mut self.tabs[ti];
         t.images_pending = t.images_pending.saturating_sub(1);
         t.needs_layout = true;
+        let all = t.images_pending == 0;
+        self.js_send(ti, json!({"type": "images", "list": [note], "all": all}).to_string());
         self.check_done(ti);
         let aid = self.tabs[self.active].id;
         self.select(aid);
@@ -982,6 +1174,39 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
             AppEvent::Css { tab, load, slot, res } => self.on_css(tab, load, slot, res),
             AppEvent::Img { tab, load, url, res } => self.on_img(tab, load, url, res),
             AppEvent::Font { tab, load, family, weight, style, res } => self.on_font(tab, load, family, weight, style, res),
+            AppEvent::Js { tab, load, msg } => self.on_js(tab, load, msg),
+            AppEvent::JsDead { tab, load, reason } => self.on_js_dead(tab, load, reason),
+            AppEvent::ToJs { tab, load, msg } => {
+                if let Some(ti) = self.tab_idx(tab) {
+                    if self.tabs[ti].doc_id == load {
+                        self.js_send(ti, msg);
+                    }
+                }
+            }
+            AppEvent::Net { tab, doc, entry } => {
+                if let Some(ti) = self.tab_idx(tab) {
+                    if self.tabs[ti].doc_id == doc {
+                        let t = &mut self.tabs[ti];
+                        if t.network.len() < 2000 {
+                            t.network.push(entry);
+                        }
+                        t.dev_dirty = t.dev_open;
+                    }
+                }
+            }
+            AppEvent::ScriptSrc { tab, doc, url, text } => {
+                if let Some(ti) = self.tab_idx(tab) {
+                    let t = &mut self.tabs[ti];
+                    if t.doc_id == doc && t.scripts.iter().map(|s| s.1.len()).sum::<usize>() < 20 << 20 {
+                        t.scripts.push((url, text));
+                    }
+                }
+            }
+            AppEvent::FetchDone { tab } => {
+                if let Some(ti) = self.tab_idx(tab) {
+                    self.tabs[ti].js_inflight = self.tabs[ti].js_inflight.saturating_sub(1);
+                }
+            }
             AppEvent::Timer { tab, load, font_block } => {
                 if let Some(ti) = self.tab_idx(tab) {
                     if self.tabs[ti].load == load {
@@ -991,6 +1216,7 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
                             // hold limit: show whatever we have
                             self.tabs[ti].css_done = true;
                             self.tabs[ti].font_block_over = true;
+                            self.tabs[ti].hold_over = true;
                         }
                         self.maybe_release(ti);
                     }
@@ -1043,10 +1269,21 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
             t.bg = out.canvas_bg;
         }
         self.sel.runs = None;
+        self.find.stale = true;
         let max = (t.doc_h - vh).max(0.0);
         if t.scroll > max {
             t.scroll = max;
         }
+        // keep the in-page editor on its control (scripts may have moved it)
+        if let Some(node) = self.editor.as_ref().map(|e| e.node) {
+            let c: Value = serde_json::from_str(&self.engine.control_for_node(node)).unwrap_or(Value::Null);
+            if let (Some(ed), Some(x)) = (self.editor.as_mut(), c["x"].as_f64()) {
+                ed.rect = (x as f32, c["y"].as_f64().unwrap_or(0.0) as f32, c["w"].as_f64().unwrap_or(0.0) as f32, c["h"].as_f64().unwrap_or(0.0) as f32);
+            } else {
+                self.editor = None; // the control is gone
+            }
+        }
+        self.js_layout(ti);
         // inline <svg> discovered during layout
         let more: Value = serde_json::from_str(&self.engine.pending_bg_images()).unwrap_or(Value::Null);
         if let Some(list) = more.as_array() {
@@ -1067,8 +1304,13 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
     pub fn set_scroll(&mut self, y: f32) {
         let max = (self.tab().doc_h - self.view_h()).max(0.0);
         let t = &mut self.tabs[self.active];
+        let old = t.scroll;
         t.scroll = y.clamp(0.0, max);
         self.menu = None;
+        if (old - self.tabs[self.active].scroll).abs() > 0.5 {
+            let y = self.tabs[self.active].scroll;
+            self.js_send(self.active, json!({"type": "scroll", "y": y}).to_string());
+        }
     }
 
     pub fn scroll_to_fragment(&mut self, frag: &str) {
@@ -1091,6 +1333,25 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
 
     pub fn click_page(&mut self, x: f32, y: f32, new_tab: bool) {
         let hit = self.hit(x, y);
+        self.last_input = Instant::now();
+        self.popup_used = false;
+        let ti = self.active;
+        if self.js_alive(ti) && !(new_tab && self.mods == (false, false, false, false)) {
+            // the page's scripts see the click; the runtime performs the
+            // default action (link, submit, checkbox) unless it is cancelled
+            let (dx, dy) = self.doc_point(x, y);
+            let node = self.engine.node_at(dx, dy);
+            let (c, s, a, m) = self.mods;
+            self.js_event(ti, json!({"kind": "click", "target": node, "x": dx, "y": dy, "button": 0, "ctrl": c || new_tab, "shift": s, "alt": a, "meta": m}));
+            // text fields and selects open immediately (focus is not cancelable)
+            if let Some(n) = hit["control"].as_u64() {
+                let kind = hit["kind"].as_str().unwrap_or("");
+                if matches!(kind, "text" | "password" | "textarea" | "select") {
+                    self.open_control(&hit, n as usize);
+                }
+            }
+            return;
+        }
         if let Some(link) = hit["link"].as_str() {
             let link = link.to_string();
             if link.to_ascii_lowercase().starts_with("javascript:") {
@@ -1113,22 +1374,48 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
                     self.tabs[self.active].needs_layout = true;
                 }
                 "submit" => self.submit(node),
-                "text" | "password" | "textarea" => {
-                    let mut field = TextField::default();
-                    field.set(hit["value"].as_str().unwrap_or(""));
-                    self.editor = Some(Editor { node, kind, rect, field });
-                    self.addr_focus = false;
-                }
-                "select" => {
-                    let items = hit["options"]
-                        .as_array()
-                        .map(|o| o.iter().map(|op| (op[1].as_str().unwrap_or("").to_string(), Some(Action::SelectOption(node, op[0].as_str().unwrap_or("").to_string())))).collect())
-                        .unwrap_or_default();
-                    let sy = rect.1 + rect.3 - self.tab().scroll + CONTENT_Y;
-                    self.menu = Some(Menu { x: rect.0, y: sy, items });
+                "text" | "password" | "textarea" | "select" => {
+                    let _ = (kind, rect);
+                    self.open_control(&hit, node);
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Open the in-page editor for a text control, or the popup for a select.
+    fn open_control(&mut self, hit: &Value, node: usize) {
+        let kind = hit["kind"].as_str().unwrap_or("").to_string();
+        let rect = (hit["x"].as_f64().unwrap_or(0.0) as f32, hit["y"].as_f64().unwrap_or(0.0) as f32, hit["w"].as_f64().unwrap_or(0.0) as f32, hit["h"].as_f64().unwrap_or(0.0) as f32);
+        if kind == "select" {
+            let items = hit["options"]
+                .as_array()
+                .map(|o| o.iter().map(|op| (op[1].as_str().unwrap_or("").to_string(), Some(Action::SelectOption(node, op[0].as_str().unwrap_or("").to_string())))).collect())
+                .unwrap_or_default();
+            let sy = rect.1 + rect.3 - self.tab().scroll + CONTENT_Y;
+            self.menu = Some(Menu { x: rect.0, y: sy, items });
+            return;
+        }
+        if self.editor.as_ref().map(|e| e.node == node).unwrap_or(false) {
+            return;
+        }
+        self.commit_editor();
+        let mut field = TextField::default();
+        field.set(hit["value"].as_str().unwrap_or(""));
+        self.editor = Some(Editor { node, kind, rect, field });
+        self.addr_focus = false;
+        let ti = self.active;
+        self.js_event(ti, json!({"kind": "focus", "target": node}));
+    }
+
+    /// The in-page editor's text changed: keep the engine and the page's scripts in sync.
+    pub fn editor_changed(&mut self) {
+        let ti = self.active;
+        if let Some(ed) = &self.editor {
+            let (node, text) = (ed.node, ed.field.text.clone());
+            self.engine.set_value(node, &text);
+            self.tabs[ti].needs_layout = true;
+            self.js_event(ti, json!({"kind": "input", "target": node, "value": text}));
         }
     }
 
@@ -1152,6 +1439,9 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
                 if let Some(t) = self.tabs.get_mut(self.active) {
                     t.needs_layout = true;
                 }
+                let ti = self.active;
+                self.js_event(ti, json!({"kind": "change", "target": ed.node}));
+                self.js_event(ti, json!({"kind": "blur", "target": ed.node}));
             }
         }
     }
@@ -1164,6 +1454,15 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
         let (dx, dy) = self.doc_point(x, y);
         let hit = self.hit(x, y);
         self.hover_link = hit["link"].as_str().unwrap_or("").to_string();
+        let ti = self.active;
+        if self.js_alive(ti) {
+            let node = self.engine.node_at(dx, dy);
+            let from = self.tabs[ti].hover_node;
+            if node != from {
+                self.tabs[ti].hover_node = node;
+                self.js_event(ti, json!({"kind": "mouseover", "target": node, "from": from, "x": dx, "y": dy}));
+            }
+        }
         if self.engine.hover_at(dx, dy) && self.tab().layout_ms < 60.0 {
             self.tabs[self.active].needs_layout = true;
         }
@@ -1361,6 +1660,18 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
         items.push(("View page source".into(), Some(Action::ViewSource)));
         items.push(("History".into(), Some(Action::History)));
         items.push(("Save page as…".into(), Some(Action::SavePage)));
+        items.push(("-".into(), None));
+        if y >= CONTENT_Y {
+            items.push(("Inspect element".into(), Some(Action::Inspect(x, y))));
+        }
+        let n = self.tab().console.iter().filter(|l| l.starts_with("[error]")).count();
+        items.push((if n > 0 { format!("JavaScript console ({} errors)", n) } else { "JavaScript console".into() }, Some(Action::Console)));
+        match self.js_state(self.active) {
+            JsState::Running => items.push(("Pause JavaScript (F8)".into(), Some(Action::PauseJs))),
+            JsState::Paused => items.push(("Resume JavaScript (F8)".into(), Some(Action::ResumeJs))),
+            _ => {}
+        }
+        items.push((if self.js_enabled { "Disable JavaScript".into() } else { "Enable JavaScript".into() }, Some(Action::ToggleJs)));
         self.menu = Some(Menu { x, y, items });
     }
 
@@ -1396,6 +1707,46 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
             Action::SelectOption(node, v) => {
                 self.engine.set_value(node, &v);
                 self.tabs[ti].needs_layout = true;
+                self.js_event(ti, json!({"kind": "input", "target": node, "value": v}));
+            }
+            Action::Console => self.open_devtools("console"),
+            Action::Find => self.open_find(),
+            Action::Pick => {
+                self.open_devtools("");
+                self.picking = true;
+            }
+            Action::Shortcuts => {
+                self.open_tab("about:shortcuts", true);
+            }
+            Action::Settings => {
+                // reuse an open settings tab
+                match self.tabs.iter().position(|t| t.url.starts_with("about:settings")) {
+                    Some(i) => {
+                        self.switch_tab(i);
+                        self.navigate(i, "about:settings", "GET", Vec::new(), String::new(), false, 0.0);
+                    }
+                    None => {
+                        self.open_tab("about:settings", true);
+                    }
+                }
+            }
+            Action::Quit => {
+                self.save_session();
+                self.quit = true;
+            }
+            Action::Devtools(p) => self.open_devtools(&p),
+            Action::Inspect(x, y) => self.inspect_at(x, y),
+            Action::PauseJs => self.pause_js(ti),
+            Action::ResumeJs => self.resume_js(ti),
+            Action::StopJs => self.stop_js(ti),
+            Action::BlockSite => self.set_site_blocked(ti, true),
+            Action::UnblockSite => self.set_site_blocked(ti, false),
+            Action::ToggleJs => {
+                self.js_enabled = !self.js_enabled;
+                self.session_dirty = true;
+                self.tabs[ti].status = if self.js_enabled { "JavaScript enabled".into() } else { "JavaScript disabled".into() };
+                let (u, sc) = (self.tabs[ti].url.clone(), self.tabs[ti].scroll);
+                self.navigate(ti, &u, "GET", Vec::new(), String::new(), false, sc);
             }
             Action::SavePage => {
                 let src = self.engine.page.as_ref().map(|p| p.source.clone()).unwrap_or_default();
@@ -1436,7 +1787,7 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
     pub const ADDR_X: f32 = 200.0;
 
     pub fn addr_rect(&self) -> (f32, f32, f32, f32) {
-        (Self::ADDR_X, TAB_H + 6.0, self.width - Self::ADDR_X - 10.0, 32.0)
+        (Self::ADDR_X, TAB_H + 6.0, self.width - Self::ADDR_X - 50.0, 32.0)
     }
 
     fn ellipsize(font: &str, text: &str, max: f32) -> String {
@@ -1475,6 +1826,11 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
                 if let Some(out) = self.engine.page.as_ref().and_then(|p| p.out.as_ref()) {
                     let mut f = fonts();
                     animated = paint::paint_page(&mut cv, &mut f, &out.dl, &self.tabs[ti].images, (0.0, scroll, w, scroll + view_h));
+                }
+                // find-in-page matches
+                for (x, y, w2, h2, cur) in self.find_rects(scroll, scroll + view_h) {
+                    let c = if cur { Color { r: 255, g: 150, b: 50, a: 170 } } else { Color { r: 255, g: 222, b: 60, a: 140 } };
+                    cv.fill_rect(x, y, w2, h2, c, 2.0);
                 }
                 // selection highlight
                 if let (Some(((sr, so), (er, eo))), Some(runs)) = (sel, runs) {
@@ -1523,7 +1879,28 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
                     cv.fill_rect(w - SCROLLBAR_W, CONTENT_Y + 2.0 + pos, SCROLLBAR_W - 3.0, thumb, Color { r: 128, g: 128, b: 128, a: 150 }, 4.0);
                 }
                 cv.pop_clip();
+                // page dialogs (alert/confirm/prompt) and script errors: a bar in the
+                // browser's own colours, outside the page's control
+                if let Some(text) = self.tabs[ti].alert.clone() {
+                    let mut f = fonts();
+                    let bar = Color { r: 255, g: 243, b: 205, a: 255 };
+                    cv.fill_rect(0.0, CONTENT_Y, w, ALERT_H, if self.dark { rgb(0x3a3220) } else { bar }, 0.0);
+                    cv.fill_rect(0.0, CONTENT_Y + ALERT_H - 1.0, w, 1.0, th.line, 0.0);
+                    drop(f);
+                    let shown = Self::ellipsize(UI_FONT, &text, w - 70.0);
+                    f = fonts();
+                    cv.text(&mut f, UI_FONT, 14.0, CONTENT_Y + 20.0, &shown, th.ink, 0.0);
+                    cv.text(&mut f, "15px system-ui", w - 28.0, CONTENT_Y + 21.0, "×", th.muted, 0.0);
+                }
             }
+        }
+        if !self.tabs.is_empty() && !self.tab().holding {
+            let mut cv = Canvas::new(pix, scale);
+            self.paint_highlight(&mut cv);
+        }
+        {
+            let mut cv = Canvas::new(pix, scale);
+            self.paint_pane(&mut cv, th.line, th.ink, th.muted, th.field, th.accent);
         }
         let mut cv = Canvas::new(pix, scale);
         let mut f = fonts();
@@ -1561,7 +1938,22 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
         let (ax, ay, aw, ah) = self.addr_rect();
         cv.fill_rect(ax, ay, aw, ah, th.field, 8.0);
         cv.border(ax, ay, aw, ah, [1.0; 4], [if self.addr_focus { th.accent } else { th.line }; 4], [engine::style::BorderStyle::Solid; 4], 8.0);
-        cv.push_clip(ax + 6.0, ay, aw - 12.0, ah);
+        // JavaScript state badge (click: JS menu)
+        if !self.tabs.is_empty() {
+            let st = self.js_state(self.active);
+            let (bx, by, bw, bh) = self.badge_rect();
+            let col = match st {
+                JsState::Running => th.accent,
+                JsState::Paused => rgb(0xb7791f),
+                JsState::Stopped | JsState::BlockedSite | JsState::Disabled => rgb(0xb91c1c),
+                JsState::None => th.muted,
+            };
+            cv.fill_rect(bx, by, bw, bh, th.chrome, 6.0);
+            let label = st.badge();
+            let lw = f.measure("600 11.5px system-ui", label);
+            cv.text(&mut f, "600 11.5px system-ui", bx + (bw - lw) / 2.0, by + bh / 2.0 + 4.5, label, col, 0.0);
+        }
+        cv.push_clip(ax + 6.0, ay, aw - 12.0 - 70.0, ah);
         let text_x = ax + 12.0;
         if self.addr_focus && self.addr.cursor != self.addr.anchor {
             let (a, b) = (self.addr.cursor.min(self.addr.anchor), self.addr.cursor.max(self.addr.anchor));
@@ -1582,7 +1974,13 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
         cv.fill_rect(0.0, h - STATUS_H, w, STATUS_H, th.chrome, 0.0);
         cv.fill_rect(0.0, h - STATUS_H, w, 1.0, th.line, 0.0);
         if !self.tabs.is_empty() {
-            let msg = if !self.hover_link.is_empty() { self.hover_link.clone() } else { self.tab().status.clone() };
+            let msg = if self.picking {
+                "Inspect: click an element in the page (Esc to cancel)".to_string()
+            } else if !self.hover_link.is_empty() {
+                self.hover_link.clone()
+            } else {
+                self.tab().status.clone()
+            };
             let right = format!("layout {} ms    {}", self.tab().layout_ms.round(), self.relay_note);
             let rw = f.measure("12px system-ui", &right);
             drop(f);
@@ -1591,9 +1989,13 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
             cv.text(&mut f, "12px system-ui", 10.0, h - 6.0, &msg, th.muted, 0.0);
             cv.text(&mut f, "12px system-ui", w - rw - 10.0, h - 6.0, &right, th.muted, 0.0);
         }
+        // ---- ⋮ menu button and the find bar
+        let kx = self.menu_button_x();
+        cv.text(&mut f, "bold 18px system-ui", kx + 11.0, TAB_H + 28.0, "⋮", th.ink, 0.0);
+        self.paint_find_bar(&mut cv, &mut f, th.field, th.line, th.ink, th.muted, th.accent);
         // ---- popup menu
         if let Some(m) = &self.menu {
-            let mw = m.items.iter().map(|(l, _)| f.measure(UI_FONT, l)).fold(160.0f32, f32::max) + 32.0;
+            let mw = menu_width(&m.items, &mut f);
             let mh: f32 = m.items.iter().map(|(l, _)| if l == "-" { 9.0 } else { 28.0 }).sum::<f32>() + 8.0;
             let (mx, my) = (m.x.min(w - mw - 4.0).max(2.0), m.y.min(h - mh - 4.0).max(2.0));
             cv.fill_rect(mx + 2.0, my + 3.0, mw, mh, Color { r: 0, g: 0, b: 0, a: 40 }, 8.0);
@@ -1606,7 +2008,12 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
                     yy += 9.0;
                     continue;
                 }
-                cv.text(&mut f, UI_FONT, mx + 14.0, yy + 18.0, l, if a.is_some() { th.ink } else { th.disabled }, 0.0);
+                let (label, key) = l.split_once('\t').unwrap_or((l.as_str(), ""));
+                cv.text(&mut f, UI_FONT, mx + 14.0, yy + 18.0, label, if a.is_some() { th.ink } else { th.disabled }, 0.0);
+                if !key.is_empty() {
+                    let kw = f.measure("12px system-ui", key);
+                    cv.text(&mut f, "12px system-ui", mx + mw - 14.0 - kw, yy + 18.0, key, th.muted, 0.0);
+                }
                 yy += 28.0;
             }
         }
@@ -1617,7 +2024,7 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
     pub fn menu_item_at(&self, x: f32, y: f32) -> Option<Option<usize>> {
         let m = self.menu.as_ref()?;
         let mut f = fonts();
-        let mw = m.items.iter().map(|(l, _)| f.measure(UI_FONT, l)).fold(160.0f32, f32::max) + 32.0;
+        let mw = menu_width(&m.items, &mut f);
         let mh: f32 = m.items.iter().map(|(l, _)| if l == "-" { 9.0 } else { 28.0 }).sum::<f32>() + 8.0;
         let (mx, my) = (m.x.min(self.width - mw - 4.0).max(2.0), m.y.min(self.height - mh - 4.0).max(2.0));
         if x < mx || x > mx + mw || y < my || y > my + mh {
@@ -1633,6 +2040,24 @@ ul{{list-style:none;padding:0;margin:0}} li{{display:flex;gap:12px;padding:5px 0
         }
         Some(None)
     }
+}
+
+pub(crate) fn net_entry(url: &str, method: &str, kind: &str, res: &Result<Response, String>, t0: Instant) -> Value {
+    match res {
+        Ok(r) => json!({"url": r.final_url, "method": method, "status": r.status, "type": kind, "size": r.body.len(), "ms": t0.elapsed().as_millis() as u64, "mime": r.content_type}),
+        Err(e) => json!({"url": url, "method": method, "status": 0, "type": kind, "size": 0, "ms": t0.elapsed().as_millis() as u64, "error": e}),
+    }
+}
+
+/// Width of a popup menu: labels plus a right-aligned shortcut column ("label\tshortcut").
+fn menu_width(items: &[(String, Option<Action>)], f: &mut Fonts) -> f32 {
+    let mut w: f32 = 160.0;
+    for (l, _) in items {
+        let (label, key) = l.split_once('\t').unwrap_or((l.as_str(), ""));
+        let kw = if key.is_empty() { 0.0 } else { f.measure("12px system-ui", key) + 36.0 };
+        w = w.max(f.measure(UI_FONT, label) + kw);
+    }
+    w + 32.0
 }
 
 struct Theme {

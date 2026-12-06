@@ -800,6 +800,8 @@ pub struct Selector {
     pub parts: Vec<(Compound, Combinator)>,
     pub specificity: u32,
     pub pseudo_element: Option<PseudoElement>,
+    /// source text (for developer tools)
+    pub text: String,
 }
 
 pub fn parse_selector_list(prelude: &[CV]) -> Option<Vec<Selector>> {
@@ -816,6 +818,96 @@ fn parse_forgiving(prelude: &[CV]) -> Vec<Selector> {
 }
 
 fn parse_complex(toks: &[CV]) -> Option<Selector> {
+    let mut s = parse_complex_inner(toks)?;
+    s.text = String::from(cv_to_string(toks).trim());
+    Some(s)
+}
+
+fn fmt_num(n: f32) -> String {
+    if n == (n as i64) as f32 && n.abs() < 1e15 {
+        alloc::format!("{}", n as i64)
+    } else {
+        alloc::format!("{}", n)
+    }
+}
+
+/// Serialise component values back to CSS text (CSS Syntax 3 §9, simplified).
+pub fn cv_to_string(v: &[CV]) -> String {
+    let mut s = String::new();
+    for c in v {
+        match c {
+            CV::T(t) => match t {
+                Tok::Ident(x) => s.push_str(x),
+                Tok::Function(x) => {
+                    s.push_str(x);
+                    s.push('(');
+                }
+                Tok::AtKeyword(x) => {
+                    s.push('@');
+                    s.push_str(x);
+                }
+                Tok::Hash(x, _) => {
+                    s.push('#');
+                    s.push_str(x);
+                }
+                Tok::Str(x) => {
+                    s.push('"');
+                    s.push_str(&x.replace('"', "\\\""));
+                    s.push('"');
+                }
+                Tok::Url(x) => {
+                    s.push_str("url(");
+                    s.push_str(x);
+                    s.push(')');
+                }
+                Tok::Delim(d) => s.push(*d),
+                Tok::Number(n) => s.push_str(&fmt_num(*n)),
+                Tok::Percentage(n) => {
+                    s.push_str(&fmt_num(*n));
+                    s.push('%');
+                }
+                Tok::Dimension(n, u) => {
+                    s.push_str(&fmt_num(*n));
+                    s.push_str(u);
+                }
+                Tok::Ws => {
+                    if !s.ends_with(' ') {
+                        s.push(' ');
+                    }
+                }
+                Tok::Colon => s.push(':'),
+                Tok::Semicolon => s.push(';'),
+                Tok::Comma => s.push_str(", "),
+                Tok::LBracket => s.push('['),
+                Tok::RBracket => s.push(']'),
+                Tok::LParen => s.push('('),
+                Tok::RParen => s.push(')'),
+                Tok::LBrace => s.push('{'),
+                Tok::RBrace => s.push('}'),
+                Tok::BadStr | Tok::BadUrl | Tok::Cdo | Tok::Cdc => {}
+            },
+            CV::Func(name, args) => {
+                s.push_str(name);
+                s.push('(');
+                s.push_str(cv_to_string(args).trim());
+                s.push(')');
+            }
+            CV::Block(open, inner) => {
+                let close = match open {
+                    '[' => ']',
+                    '(' => ')',
+                    _ => '}',
+                };
+                s.push(*open);
+                s.push_str(cv_to_string(inner).trim());
+                s.push(close);
+            }
+        }
+    }
+    s.replace(" ,", ",").replace(",  ", ", ")
+}
+
+fn parse_complex_inner(toks: &[CV]) -> Option<Selector> {
     let mut compounds: Vec<Compound> = Vec::new();
     let mut combs: Vec<Combinator> = Vec::new();
     let mut cur = Compound::default();
@@ -1000,7 +1092,7 @@ fn parse_complex(toks: &[CV]) -> Option<Selector> {
         parts.push((compounds[k].clone(), comb));
     }
     let specificity = (spec.0.min(255) << 16) | (spec.1.min(255) << 8) | spec.2.min(255);
-    Some(Selector { parts, specificity, pseudo_element: pe })
+    Some(Selector { parts, specificity, pseudo_element: pe, text: String::new() })
 }
 
 fn add_spec(spec: &mut (u32, u32, u32), s: u32) {

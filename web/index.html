@@ -10,6 +10,9 @@
   @media (prefers-color-scheme: dark) {
     :root { --chrome: #232220; --line: #3b3936; --ink: #ecebe8; --muted: #a29e97; --accent: #fb923c; --field: #171615; --hover: #34322f; --menu: #2b2a27; --disabled: #5d5a55; --strip: #191817; }
   }
+  /* theme chosen in Settings (overrides the system preference) */
+  :root.theme-light { color-scheme: light; --chrome: #f1f0ee; --line: #d6d3ce; --ink: #22211f; --muted: #6f6b65; --accent: #c2410c; --field: #fff; --hover: #e3e1dd; --menu: #fff; --disabled: #b5b1aa; --strip: #e4e2de; }
+  :root.theme-dark { color-scheme: dark; --chrome: #232220; --line: #3b3936; --ink: #ecebe8; --muted: #a29e97; --accent: #fb923c; --field: #171615; --hover: #34322f; --menu: #2b2a27; --disabled: #5d5a55; --strip: #191817; }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; font: 13px/1.3 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: var(--chrome); }
   #bar, #foot { user-select: none; -webkit-user-select: none; }
@@ -41,14 +44,44 @@
   #view { position: relative; flex: 1; overflow: auto; background: var(--field); user-select: none; -webkit-user-select: none; }
   #canvas { position: sticky; top: 0; left: 0; display: block; }
   #spacer { position: absolute; top: 0; left: 0; width: 1px; pointer-events: none; }
+  #jsbadge { margin-left: 6px; padding: 0 10px; white-space: nowrap; min-width: 58px; border: 1px solid var(--line); border-radius: 6px; background: var(--chrome); color: var(--accent); font: 600 12px system-ui, sans-serif; cursor: pointer; }
+  #jsbadge.paused { color: #b7791f; } #jsbadge.off { color: #b91c1c; } #jsbadge.none { color: var(--muted); }
+  #nav { display: flex; }
+  #devpane { flex: none; display: flex; flex-direction: column; height: 320px; border-top: 1px solid var(--line); background: var(--field); }
+  #devpane[hidden] { display: none; }
+  #devsplit { height: 5px; cursor: row-resize; background: var(--chrome); border-bottom: 1px solid var(--line); flex: none; }
+  #devnav { height: 30px; width: 100%; flex: none; display: block; }
+  #devview { position: relative; flex: 1; overflow: auto; }
+  #devcanvas { position: sticky; top: 0; left: 0; display: block; }
+  #devspacer { position: absolute; top: 0; left: 0; width: 1px; }
+  #devin { flex: none; display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px; border-top: 1px solid var(--line); }
+  #devin span { color: var(--accent); font: bold 13px monospace; }
+  #devinput { flex: 1; border: 0; outline: 0; background: transparent; color: var(--ink); font: 12.5px monospace; }
   #foot { display: flex; gap: 14px; align-items: center; padding: 3px 10px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; min-height: 22px; }
   #status { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   #mode { white-space: nowrap; cursor: help; }
   #perf { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  #jsbar { display: flex; align-items: center; gap: 10px; padding: 6px 14px; background: #fff3cd; color: #3d3423; border-bottom: 1px solid var(--line); font-size: 13px; }
+  #jsbar[hidden] { display: none; }
+  #jsbar span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #jsbar button { border: 0; background: none; font-size: 16px; color: inherit; cursor: pointer; }
+  @media (prefers-color-scheme: dark) { #jsbar { background: #3a3220; color: #f1e6c8; } }
   #ctx { display: none; position: fixed; z-index: 20; min-width: 200px; padding: 4px; background: var(--menu); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.22); }
   #ctx button { display: block; width: 100%; text-align: left; padding: 6px 12px; border: 0; border-radius: 5px; background: none; color: inherit; font: inherit; cursor: default; }
   #ctx button:hover:not(:disabled) { background: var(--accent); color: #fff; }
   #ctx button:disabled { color: var(--disabled); }
+  #ctx button { display: flex; gap: 28px; }
+  #ctx button .k { margin-left: auto; color: var(--muted); font-size: 12px; }
+  #ctx button:hover:not(:disabled) .k { color: #fff; }
+  #menubtn { margin-left: 4px; width: 34px; height: 32px; border: 0; border-radius: 8px; background: none; color: var(--ink); font: bold 18px system-ui, sans-serif; cursor: pointer; }
+  #menubtn:hover { background: var(--line); }
+  #findbar { position: fixed; z-index: 15; display: flex; align-items: center; gap: 4px; width: 380px; height: 34px; padding: 0 6px 0 12px; background: var(--field); border: 1px solid var(--accent); border-radius: 8px; box-shadow: 0 4px 14px rgba(0,0,0,.18); }
+  #findbar[hidden] { display: none; }
+  #findinput { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--ink); font: 13px system-ui, sans-serif; }
+  #findcount { color: var(--muted); font-size: 12px; padding: 0 8px; border-right: 1px solid var(--line); white-space: nowrap; }
+  #findcount.none { color: #b91c1c; }
+  #findbar button { width: 28px; height: 26px; border: 0; border-radius: 5px; background: none; color: var(--ink); font-size: 15px; cursor: pointer; }
+  #findbar button:hover { background: var(--line); }
   #ctx .sep { height: 1px; margin: 4px 6px; background: var(--line); }
   .overlay { position: absolute; z-index: 5; margin: 0; border: 2px solid var(--accent); border-radius: 2px; font: 13.333px sans-serif; padding: 1px 3px; background: #fff; }
 </style>
@@ -62,9 +95,12 @@
     <button id="fwd" title="Forward (Alt+→)" disabled>→</button>
     <button id="reload" title="Reload">↻</button>
     <button id="home" title="Start page">⌂</button>
-    <form id="nav"><input id="addr" spellcheck="false" autocomplete="off" placeholder="Enter an http:// address, data: URL, or about: page"></form>
+    <form id="nav"><input id="addr" spellcheck="false" autocomplete="off" placeholder="Enter an http:// address, data: URL, or about: page"><button type="button" id="jsbadge" title="JavaScript (pause, stop, block; developer tools)">JS</button></form>
+    <button id="menubtn" title="Menu: history, find, developer tools, shortcuts…" aria-label="Menu">⋮</button>
   </div>
   <div id="view"><div id="spacer"></div><canvas id="canvas"></canvas></div>
+  <div id="findbar" hidden><input id="findinput" placeholder="Find in page" spellcheck="false" autocomplete="off"><span id="findcount"></span><button id="findprev" title="Previous (Shift+Enter)">↑</button><button id="findnext" title="Next (Enter)">↓</button><button id="findclose" title="Close (Esc)">×</button></div>
+  <div id="devpane" hidden><div id="devsplit"></div><canvas id="devnav"></canvas><div id="devview"><div id="devspacer"></div><canvas id="devcanvas"></canvas></div><div id="devin"><span>›</span><input id="devinput" spellcheck="false" autocomplete="off" placeholder="Evaluate JavaScript in the page — $0 is the selected element"></div></div>
   <div id="foot"><span id="status">Starting…</span><span id="perf"></span><span id="mode"></span></div>
 </div>
 
@@ -119,6 +155,7 @@
   <li><a href="view-source:about:demo">View source</a><p>Prefix any address with <code>view-source:</code></p></li>
   <li><a href="http://info.cern.ch/hypertext/WWW/TheProject.html">The first website</a><p>A real http:// site (needs the relay, see below).</p></li>
   <li><a href="https://example.com/">An https:// site</a><p>TLS via the relay; the engine still writes the HTTP.</p></li>
+  <li><a href="data:text/html;base64,PCFET0NUWVBFIGh0bWw+PGh0bWw+PGhlYWQ+PG1ldGEgbmFtZT0iY29sb3Itc2NoZW1lIiBjb250ZW50PSJsaWdodCBkYXJrIj48dGl0bGU+SmF2YVNjcmlwdCBkZW1vPC90aXRsZT4KPHN0eWxlPmJvZHl7Zm9udDoxNnB4LzEuNSBzeXN0ZW0tdWksc2Fucy1zZXJpZjttYXgtd2lkdGg6NjQwcHg7bWFyZ2luOjMycHggYXV0bztwYWRkaW5nOjAgMjBweH1idXR0b257Zm9udDppbmhlcml0O3BhZGRpbmc6NnB4IDE0cHh9bGkuZG9uZXt0ZXh0LWRlY29yYXRpb246bGluZS10aHJvdWdoO2NvbG9yOiM4ODh9aW5wdXR7Zm9udDppbmhlcml0O3BhZGRpbmc6NXB4IDhweDt3aWR0aDo2MCV9PC9zdHlsZT48L2hlYWQ+Cjxib2R5PjxoMT5KYXZhU2NyaXB0IGRlbW88L2gxPgo8cD5UaGlzIHBhZ2UgaXMgc3RhdGljIEhUTUw7IGV2ZXJ5dGhpbmcgYmVsb3cgaXMgYnVpbHQgYnkgaXRzIHNjcmlwdCwgcnVubmluZyBpbiB0aGUgcGFnZSdzIG93biBzYW5kYm94LjwvcD4KPHA+PGJ1dHRvbiBpZD0iYiI+Q2xpY2tlZCAwIHRpbWVzPC9idXR0b24+IDxzcGFuIGlkPSJjbG9jayI+PC9zcGFuPjwvcD4KPGZvcm0gaWQ9ImYiPjxpbnB1dCBpZD0idCIgcGxhY2Vob2xkZXI9IkFkZCBhIHRvLWRvIGFuZCBwcmVzcyBFbnRlciI+IDxidXR0b24+QWRkPC9idXR0b24+PC9mb3JtPgo8dWwgaWQ9Imxpc3QiPjwvdWw+CjxzY3JpcHQ+CnZhciBuID0gMCwgYiA9IGRvY3VtZW50LmdldEVsZW1lbnRCeUlkKCdiJyk7CmIuYWRkRXZlbnRMaXN0ZW5lcignY2xpY2snLCBmdW5jdGlvbiAoKSB7IGIudGV4dENvbnRlbnQgPSAnQ2xpY2tlZCAnICsgKCsrbikgKyAobiA9PT0gMSA/ICcgdGltZScgOiAnIHRpbWVzJyk7IH0pOwpzZXRJbnRlcnZhbChmdW5jdGlvbiAoKSB7IGRvY3VtZW50LmdldEVsZW1lbnRCeUlkKCdjbG9jaycpLnRleHRDb250ZW50ID0gbmV3IERhdGUoKS50b0xvY2FsZVRpbWVTdHJpbmcoKTsgfSwgMTAwMCk7CnZhciBzdG9yZSA9IG51bGw7IHRyeSB7IHN0b3JlID0gd2luZG93LmxvY2FsU3RvcmFnZTsgc3RvcmUubGVuZ3RoOyB9IGNhdGNoIChlKSB7IHN0b3JlID0gbnVsbDsgfSAvLyBkYXRhOiBwYWdlcyBoYXZlIG5vIHN0b3JhZ2UKdmFyIGl0ZW1zID0gSlNPTi5wYXJzZSgoc3RvcmUgJiYgc3RvcmUuZ2V0SXRlbSgndG9kb3MnKSkgfHwgJ1siVHJ5IGNsaWNraW5nIGFuIGl0ZW0iXScpOwpmdW5jdGlvbiByZW5kZXIoKSB7CiAgdmFyIHVsID0gZG9jdW1lbnQuZ2V0RWxlbWVudEJ5SWQoJ2xpc3QnKTsgdWwuaW5uZXJIVE1MID0gJyc7CiAgaXRlbXMuZm9yRWFjaChmdW5jdGlvbiAodCwgaSkgeyB2YXIgbGkgPSBkb2N1bWVudC5jcmVhdGVFbGVtZW50KCdsaScpOyBsaS50ZXh0Q29udGVudCA9IHQ7IGxpLm9uY2xpY2sgPSBmdW5jdGlvbiAoKSB7IGxpLmNsYXNzTGlzdC50b2dnbGUoJ2RvbmUnKTsgfTsgdWwuYXBwZW5kQ2hpbGQobGkpOyB9KTsKICBpZiAoc3RvcmUpIHN0b3JlLnNldEl0ZW0oJ3RvZG9zJywgSlNPTi5zdHJpbmdpZnkoaXRlbXMpKTsKfQpkb2N1bWVudC5nZXRFbGVtZW50QnlJZCgnZicpLmFkZEV2ZW50TGlzdGVuZXIoJ3N1Ym1pdCcsIGZ1bmN0aW9uIChlKSB7IGUucHJldmVudERlZmF1bHQoKTsgdmFyIHQgPSBkb2N1bWVudC5nZXRFbGVtZW50QnlJZCgndCcpOyBpZiAodC52YWx1ZS50cmltKCkpIHsgaXRlbXMucHVzaCh0LnZhbHVlLnRyaW0oKSk7IHQudmFsdWUgPSAnJzsgcmVuZGVyKCk7IH0gfSk7CnJlbmRlcigpOwo8L3NjcmlwdD48L2JvZHk+PC9odG1sPgo=">JavaScript</a><p>A small script-driven page: events, timers and forms.</p></li>
 </ul>
 
 <h2>Pipeline</h2>
@@ -129,11 +166,13 @@
 <tr><td>HTML</td><td>WHATWG tokenizer state machine with all 2,231 named character references; tree builder with implied tags, scopes, formatting-element reconstruction, table fix-ups and foster parenting</td></tr>
 <tr><td>CSS</td><td>CSS Syntax 3 tokenizer, selectors with specificity, <code>@media</code>, <code>@import</code>, <code>@supports</code>, cascade with origins and <code>!important</code>, inheritance, custom properties and <code>var()</code>, <code>calc()</code></td></tr>
 <tr><td>Layout</td><td>Normal flow with margin collapsing, inline formatting with line breaking and text-align, floats, relative / absolute / fixed positioning, lists, tables (CSS 2.1 §17), flexbox</td></tr>
+<tr><td>JavaScript</td><td>Page scripts run in an isolated sandbox (a V8 isolate in the desktop app; an opaque-origin worker on the host's engine in the web version) against a DOM, events, timers, fetch/XHR, storage and history implemented for this browser; the browser enforces the same-origin policy and CORS</td></tr>
 </table>
 
 <h2>Using it</h2>
 <p style="font: 15px/1.6 sans-serif"><b>Tabs:</b> <code>Alt+T</code> new tab, <code>Alt+W</code> close, <code>Alt+1…9</code> or <code>Ctrl+PgUp/PgDn</code> to switch; middle-click a link to open it in a background tab. <b>History:</b> <code>Alt+H</code> or <a href="about:history">about:history</a>. Your tabs are restored when you come back.</p>
-<p style="font: 15px/1.6 sans-serif">Drag to select text, double-click a word, triple-click a line, <code>Ctrl/⌘+A</code> to select all and <code>Ctrl/⌘+C</code> to copy. Right-click for a context menu (open links in new tabs, copy link addresses, view source, save the page). The page follows your system's light or dark setting.</p>
+<p style="font: 15px/1.6 sans-serif">Drag to select text, double-click a word, triple-click a line, <code>Ctrl/⌘+A</code> to select all and <code>Ctrl/⌘+C</code> to copy. Right-click for a context menu (open links in new tabs, copy link addresses, view source, save the page, inspect element). The page follows your system's light or dark setting.</p>
+<p style="font: 15px/1.6 sans-serif"><b>Developer tools:</b> <code>Alt+I</code> (desktop app: <code>F12</code>) — Elements, Console, Network, Sources and Storage; <code>Alt+J</code> console, <code>Alt+C</code> pick an element. <b>Find:</b> <code>Ctrl+F</code>. Everything with a shortcut is also in the <b>⋮</b> menu at the right of the toolbar (<b>Keyboard shortcuts</b> lists them all). <b>Scripts:</b> the <b>JS</b> button next to the address bar pauses, resumes (<code>F8</code>) or stops a page's scripts and blocks JavaScript per site.</p>
 
 <h2>Networking</h2>
 <p class="note">A web page cannot open raw TCP sockets, so there are two modes (see the bottom-right corner).
@@ -348,6 +387,10 @@ With the bundled <b>relay</b> running, the Rust engine writes each HTTP/1.1 requ
 </html>
 </script>
 
+<script src="scripting.js"></script>
+<script src="devtools.js"></script>
+<script src="menu.js"></script>
+<script src="settings.js"></script>
 <script src="browser.js"></script>
 </body>
 </html>

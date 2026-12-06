@@ -206,6 +206,11 @@ fn handle(mut s: TcpStream, root: Option<PathBuf>, port: u16) {
 
 static INDEX_HTML: &[u8] = include_bytes!("../../web/index.html");
 static BROWSER_JS: &[u8] = include_bytes!("../../web/browser.js");
+static SCRIPTING_JS: &[u8] = include_bytes!("../../web/scripting.js");
+static DEVTOOLS_JS: &[u8] = include_bytes!("../../web/devtools.js");
+static MENU_JS: &[u8] = include_bytes!("../../web/menu.js");
+static SETTINGS_JS: &[u8] = include_bytes!("../../web/settings.js");
+static RUNTIME_JS: &[u8] = include_bytes!("../../web/runtime.js");
 #[cfg(embedded_wasm)]
 static ENGINE_WASM: Option<&[u8]> = Some(include_bytes!("../../web/engine.wasm"));
 #[cfg(not(embedded_wasm))]
@@ -215,6 +220,11 @@ fn embedded(rel: &str) -> Option<&'static [u8]> {
     match rel {
         "index.html" => Some(INDEX_HTML),
         "browser.js" => Some(BROWSER_JS),
+        "scripting.js" => Some(SCRIPTING_JS),
+        "devtools.js" => Some(DEVTOOLS_JS),
+        "menu.js" => Some(MENU_JS),
+        "settings.js" => Some(SETTINGS_JS),
+        "runtime.js" => Some(RUNTIME_JS),
         "engine.wasm" => ENGINE_WASM,
         _ => None,
     }

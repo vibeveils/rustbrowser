@@ -7,7 +7,7 @@ use engine::url::Url;
 use std::sync::Mutex;
 
 #[path = "../../relay/src/net.rs"]
-mod net;
+pub(crate) mod net;
 
 pub struct Response {
     pub status: u16,

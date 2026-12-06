@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<!-- expect:
+json=hello world
+xhr=200 pong
+fetch-fail=TypeError
+ext-script-ran
+cookie=a=1; b=2
+storage=v1
+-->
+<!-- harness: { scripts: { 'http://test.local/ext.js': "document.getElementById('e').textContent='ext-script-ran'" },
+  fetch: (m) => m.url.endsWith('/data.json') ? { ok: true, status: 200, statusText: 'OK', url: m.url, headers: [['content-type','application/json']], body: Buffer.from('{"msg":"hello world"}').toString('base64') }
+       : m.url.endsWith('/ping') ? { ok: true, status: 200, statusText: 'OK', url: m.url, headers: [], body: Buffer.from('pong').toString('base64') } : null,
+  cookie: 'a=1' } -->
+<body><p id="j"></p><p id="x"></p><p id="f"></p><p id="e"></p><p id="c"></p><p id="s"></p>
+<script src="ext.js"></script>
+<script>
+fetch('data.json').then(function(r){ return r.json() }).then(function(d){ document.getElementById('j').textContent = 'json=' + d.msg });
+var x = new XMLHttpRequest(); x.open('GET', '/ping'); x.onload = function(){ document.getElementById('x').textContent = 'xhr=' + x.status + ' ' + x.responseText }; x.send();
+fetch('http://unreachable.invalid/x').catch(function(e){ document.getElementById('f').textContent = 'fetch-fail=' + e.name });
+document.cookie = 'b=2; path=/'; document.cookie = 'h=1; HttpOnly';
+document.getElementById('c').textContent = 'cookie=' + document.cookie;
+localStorage.setItem('k', 'v1'); document.getElementById('s').textContent = 'storage=' + localStorage.k;
+</script>

@@ -1,0 +1,12 @@
+<!DOCTYPE html><title>lodash</title>
+<!-- expect:
+chunks=[[1,2],[3,4],[5]]
+debounced=1
+-->
+<p id="o"></p><p id="d"></p>
+<script src="lib/lodash.min.js"></script>
+<script>
+document.getElementById('o').textContent = 'chunks=' + JSON.stringify(_.chunk([1,2,3,4,5], 2));
+var n = 0, f = _.debounce(function(){ n++; document.getElementById('d').textContent = 'debounced=' + n; }, 30);
+f(); f(); f();
+</script>

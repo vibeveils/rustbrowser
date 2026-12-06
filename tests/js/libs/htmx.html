@@ -1,0 +1,8 @@
+<!DOCTYPE html><title>htmx</title>
+<!-- expect:
+htmx swapped this in
+-->
+<!-- harness: { events: [{ kind: 'click', target: 'hbtn', x: 1, y: 1 }], wait: 2500 } -->
+<button id="hbtn" hx-get="fragment.html" hx-target="#target" hx-swap="innerHTML">Load</button>
+<div id="target">waiting</div>
+<script src="lib/htmx.min.js"></script>

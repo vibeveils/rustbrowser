@@ -227,6 +227,66 @@ impl Jar {
     }
 }
 
+impl Jar {
+    pub fn len(&self) -> usize {
+        self.cookies.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cookies.is_empty()
+    }
+
+    /// Every cookie that would be sent to `url`, HttpOnly included (developer tools):
+    /// JSON [[name, value, domain, path, expires|null, secure, httpOnly], ...]
+    pub fn list_json(&mut self, url: &Url, now: f64) -> String {
+        self.cookies.retain(|c| c.expires.map(|e| e > now).unwrap_or(true));
+        let host = url.host().to_ascii_lowercase();
+        let path = if url.path.is_empty() { "/" } else { url.path.as_str() };
+        let v: Vec<String> = self
+            .cookies
+            .iter()
+            .filter(|c| if c.host_only { host == c.domain } else { domain_match(&host, &c.domain) })
+            .filter(|c| path_match(path, &c.path))
+            .map(|c| {
+                alloc::format!(
+                    "[{},{},{},{},{},{},{}]",
+                    crate::json_str(&c.name),
+                    crate::json_str(&c.value),
+                    crate::json_str(&c.domain),
+                    crate::json_str(&c.path),
+                    c.expires.map(|e| alloc::format!("{}", e as i64)).unwrap_or_else(|| "null".into()),
+                    c.secure,
+                    c.http_only
+                )
+            })
+            .collect();
+        alloc::format!("[{}]", v.join(","))
+    }
+
+    /// `document.cookie`: like `header_for`, without HttpOnly cookies (§5.4, §8.5).
+    pub fn script_cookies(&mut self, url: &Url, now: f64) -> String {
+        let saved: Vec<Cookie> = self.cookies.iter().filter(|c| c.http_only).cloned().collect();
+        self.cookies.retain(|c| !c.http_only);
+        let s = self.header_for(url, now).unwrap_or_default();
+        self.cookies.extend(saved);
+        s
+    }
+    /// A cookie string written by a script: HttpOnly cookies may not be
+    /// created or overwritten from scripts (RFC 6265 §5.3 step 10).
+    pub fn set_from_script(&mut self, header: &str, url: &Url, now: f64) {
+        let lower = header.to_ascii_lowercase();
+        if lower.split(';').skip(1).any(|a| a.trim() == "httponly") {
+            return;
+        }
+        let name = header.split(';').next().unwrap_or("").split('=').next().unwrap_or("").trim().to_string();
+        let host = url.host().to_ascii_lowercase();
+        if self.cookies.iter().any(|c| c.http_only && c.name == name && domain_match(&host, &c.domain)) {
+            return;
+        }
+        self.set(header, url, now);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

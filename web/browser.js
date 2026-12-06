@@ -81,6 +81,9 @@ const builtin = {
   'about:blank': '',
   'about:history': (q) => historyPage(q),
   'about:tabs': () => tabsPage(),
+  'about:console': (q) => consolePage(q),
+  'about:shortcuts': () => shortcutsPage(),
+  'about:settings': (q) => settingsPage(q),
   'about:home': () => document.getElementById('home-page').textContent,
   'about:demo': () => document.getElementById('demo-page').textContent,
   'about:tables': () => document.getElementById('tables-page').textContent,
@@ -110,7 +113,10 @@ async function fetchRaw(url, method = 'GET', body = null, ctype = '', wantBytes 
     if (src === undefined) throw new Error('Unknown about: page');
     const submitted = method === 'POST' && body ? dec.decode(body) : (query || '');
     const bytes = enc.encode(typeof src === 'function' ? src(submitted, method) : src);
-    return finishLocal(bytes, 'text/html; charset=utf-8', wantBytes);
+    const r = finishLocal(bytes, 'text/html; charset=utf-8', wantBytes);
+    // a settings form submission is shown as plain about:settings (the token stays out of the address bar)
+    if (key === 'about:settings' && query) r.finalUrl = 'about:settings';
+    return r;
   }
   if (info.scheme === 'data') {
     if (call('data_url', url) !== 0) throw new Error('Bad data: URL: ' + outStr());
@@ -188,6 +194,7 @@ function newTab(url) {
     images: new Map(), animated: new Set(), patterns: new WeakMap(), fonts: [],
     loadId: 0, loading: false, holding: false, loaded: false, pendingScroll: 0, needsLoad: false,
     docHeight: 0, docWidth: 0, bg: '#ffffff', scroll: 0, lastLayoutMs: 0, status: '',
+    js: null, jsReady: Promise.resolve(), docId: 0, console: [], alert: null, hoverNode: -1, sessionStorage: {}, referrer: '',
   };
 }
 
@@ -218,6 +225,9 @@ function switchTab(tab) {
   updateNav();
   setLoadingUI(tab.loading);
   status(tab.status);
+  showAlert(tab, tab.alert);
+  devOnSwitch(tab);
+  if (find.open) setTimeout(findChanged, 0);
   renderTabs();
   if (tab.needsLoad) {
     tab.needsLoad = false;
@@ -234,8 +244,10 @@ function closeTab(tab) {
   const i = tabs.indexOf(tab);
   if (i < 0) return;
   tab.loadId++;
+  stopJS(tab);
   freeImages(tab);
   W.close_tab(tab.id);
+  W.close_tab(devId(tab));
   tabs.splice(i, 1);
   if (!tabs.length) { openTab('about:home'); return; }
   if (T === tab) { T = null; switchTab(tabs[Math.min(i, tabs.length - 1)]); }
@@ -279,7 +291,7 @@ const store = {
 let browsingHistory = store.get('rwb.history', []);
 
 function recordVisit(url, title) {
-  if (/^(about:(blank|history)|view-source:)/.test(url)) return;
+  if (/^(about:(blank|history|settings)|view-source:)/.test(url)) return;
   const last = browsingHistory[browsingHistory.length - 1];
   if (last && last.url === url) { last.title = title; last.t = Date.now(); }
   else browsingHistory.push({ url, title, t: Date.now() });
@@ -294,7 +306,7 @@ function saveSession() {
     if (T) T.scroll = view.scrollTop;
     store.set('rwb.session', {
       active: tabs.indexOf(T),
-      tabs: tabs.map((t) => ({ hist: t.hist.list.map((e, i) => ({ url: e.url, title: e.title || '', scroll: i === t.hist.idx ? t.scroll : e.scroll || 0 })), idx: t.hist.idx, title: t.title })),
+      tabs: tabs.map((t) => ({ hist: t.hist.list.map((e, i) => ({ url: e.url, title: e.title || '', scroll: i === t.hist.idx ? t.scroll : e.scroll || 0, state: e.state || null })), idx: t.hist.idx, title: t.title })),
     });
   }, 200);
 }
@@ -400,13 +412,16 @@ async function navigate(url, { tab = T, method = 'GET', body = null, ctype = '',
     const cur = outJSON();
     if (t.fragment && t.nofrag === cur.nofrag) {
       if (push) pushHistory(tab, t.href, tab.title);
+      const old = tab.url;
       tab.url = t.href;
       if (tab === T) { addr.value = t.href; scrollToFragment(t.fragment); }
+      if (old !== t.href) jsSend(tab, { type: 'hashchange', url: t.href });
       return;
     }
   }
   if (tab.holding) releaseHold(tab);
   const id = ++tab.loadId;
+  const navStart = performance.now();
   if (tab === T) { closeOverlay(); hideMenu(); addr.value = url; }
   setLoading(tab, true);
   setStatus(tab, 'Loading ' + target + ' …');
@@ -428,7 +443,10 @@ async function navigate(url, { tab = T, method = 'GET', body = null, ctype = '',
   tab.holding = true;
   tab.pendingScroll = scroll;
   tab.loaded = false;
+  tab.docId = id;
+  if (push) tab.referrer = /^https?:/.test(tab.url) ? tab.url : '';
   const doc = withTab(tab, () => {
+    W.set_scripting(jsAllowed(finalUrl) && !viewSource && scriptable(finalUrl) ? 1 : 0);
     call('set_body', res.bytes, viewSource ? 'text/plain; charset=utf-8' : (res.contentType || ''));
     call('load_document', viewSource ? 'view-source:' + finalUrl : finalUrl);
     return outJSON();
@@ -447,6 +465,12 @@ async function navigate(url, { tab = T, method = 'GET', body = null, ctype = '',
   freeImages(tab);
   if (tab === T) clearSelection();
   tab.loaded = true;
+  tab.network = [{ url: finalUrl, method, status: res.status, type: 'document', size: res.bytes ? res.bytes.length : 0, ms: Math.round(performance.now() - navStart), initiator: 'navigation', error: res.status ? '' : 'network error' }];
+  tab.scripts = [];
+  tab.jsStopped = null;
+  withTab(tab, () => W.devtools_reset());
+  devDirty(tab);
+  if (!viewSource) startJS(tab); else { stopJS(tab); tab.js = null; tab.jsReady = Promise.resolve(); }
   const { cssDone, allDone } = loadResources(tab, doc.resources, id);
   const limit = new Promise((r) => setTimeout(r, HOLD_LIMIT_MS));
   const t0 = performance.now();
@@ -457,10 +481,14 @@ async function navigate(url, { tab = T, method = 'GET', body = null, ctype = '',
   const left = Math.min(FONT_BLOCK_MS, Math.max(0, HOLD_LIMIT_MS - (performance.now() - t0)));
   await Promise.race([fontsDone, new Promise((r) => setTimeout(r, left))]);
   if (id !== tab.loadId) return;
+  // and for the page's scripts to have run (DOMContentLoaded), within the hold limit
+  await Promise.race([tab.jsReady, new Promise((r) => setTimeout(r, Math.max(0, HOLD_LIMIT_MS - (performance.now() - t0))))]);
+  if (id !== tab.loadId) return;
   releaseHold(tab);
   setStatus(tab, 'Loading images…');
   await allDone;
   if (id !== tab.loadId) return;
+  jsSend(tab, { type: 'images', list: [], all: true });
   setLoading(tab, false);
   setStatus(tab, res.status && res.status >= 400 ? `HTTP ${res.status}` : 'Done');
 }
@@ -529,14 +557,16 @@ function freeImages(tab) {
 
 function loadResources(tab, list, id) {
   const loadCss = async (r) => {
+    const t0 = performance.now();
     try {
       const res = await fetchFollow(r.url, 'GET', null, '', true);
+      netLog(tab, { url: res.finalUrl || r.url, method: 'GET', status: res.status, type: 'stylesheet', size: res.bytes ? res.bytes.length : 0, ms: Math.round(performance.now() - t0) });
       if (id !== tab.loadId) return;
       if (res.status >= 400) return;
       const more = withTab(tab, () => { call('add_stylesheet', r.id, res.bytes, res.contentType || 'text/css'); return outJSON(); });
       scheduleRelayout(tab);
       await Promise.all(more.map((m) => loadCss(m)));
-    } catch (e) { console.warn('css', r.url, e); }
+    } catch (e) { netLog(tab, { url: r.url, method: 'GET', status: 0, type: 'stylesheet', size: 0, ms: Math.round(performance.now() - t0), error: String(e && e.message || e) }); }
   };
   const cssDone = Promise.all(list.filter((r) => r.kind === 'css').map(loadCss));
   const imgTasks = list.filter((r) => r.kind === 'img').map((r) => loadImage(tab, r.url, id));
@@ -566,7 +596,7 @@ function pushHistory(tab, url, title) {
   const h = tab.hist;
   if (h.list[h.idx]) h.list[h.idx].scroll = tab === T ? view.scrollTop : tab.scroll;
   h.list.length = h.idx + 1;
-  h.list.push({ url, title, scroll: 0 });
+  h.list.push({ url, title, scroll: 0, doc: tab.docId, state: null });
   h.idx = h.list.length - 1;
   if (h.list.length > 100) { h.list.shift(); h.idx--; }
   if (tab === T) updateNav();
@@ -574,8 +604,10 @@ function pushHistory(tab, url, title) {
 
 function replaceHistory(tab, url, title, scroll = 0) {
   const h = tab.hist;
-  if (h.idx < 0) { h.list = [{ url, title, scroll }]; h.idx = 0; }
-  else h.list[h.idx] = { url, title, scroll };
+  const prev = h.list[h.idx];
+  const st = prev && prev.url === url ? prev.state : null;
+  if (h.idx < 0) { h.list = [{ url, title, scroll, doc: tab.docId, state: null }]; h.idx = 0; }
+  else h.list[h.idx] = { url, title, scroll, doc: tab.docId, state: st };
   if (tab === T) updateNav();
 }
 
@@ -588,10 +620,25 @@ function go(delta) {
   const h = T.hist;
   const i = h.idx + delta;
   if (i < 0 || i >= h.list.length) return;
-  if (h.list[h.idx]) h.list[h.idx].scroll = view.scrollTop;
+  const old = h.list[h.idx];
+  if (old) old.scroll = view.scrollTop;
   h.idx = i;
   updateNav();
-  navigate(h.list[i].url, { push: false, scroll: h.list[i].scroll });
+  const e = h.list[i];
+  // entries of the current document (fragments, pushState) don't reload it
+  if (e.doc && e.doc === T.docId && T.loaded && !T.holding) {
+    T.url = e.url;
+    addr.value = e.url;
+    view.scrollTop = e.scroll || 0;
+    const fo = old && parseURL(old.url), fn = parseURL(e.url);
+    if (fo && fn && fo.fragment !== fn.fragment && !e.state && !(old && old.state)) {
+      if (fn.fragment) scrollToFragment(fn.fragment);
+      jsSend(T, { type: 'hashchange', url: e.url, pop: true, state: null });
+    } else jsSend(T, { type: 'popstate', url: e.url, state: e.state || null });
+    saveSession();
+    return;
+  }
+  navigate(e.url, { push: false, scroll: e.scroll });
 }
 
 function scrollToFragment(frag) {
@@ -650,6 +697,7 @@ imgHolder.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;over
 document.body.appendChild(imgHolder);
 
 async function loadImage(tab, url, id) {
+  const t0 = performance.now();
   try {
     const info = call('url_parse', url) === 0 ? outJSON() : null;
     let src = url, type = '', bytes = null;
@@ -688,9 +736,13 @@ async function loadImage(tab, url, id) {
     }
     tab.images.set(url, drawable);
     withTab(tab, () => call('image_state', url, w, h, mode));
+    jsImage(tab, url, true, w, h);
+    if (!url.startsWith('data:')) netLog(tab, { url, method: 'GET', status: 200, type: 'image', size: bytes ? bytes.length : 0, ms: Math.round(performance.now() - t0) });
   } catch (e) {
     if (id !== tab.loadId) return;
     withTab(tab, () => call('image_state', url, 0, 0, 0));
+    jsImage(tab, url, false, 0, 0);
+    netLog(tab, { url, method: 'GET', status: 0, type: 'image', size: 0, ms: Math.round(performance.now() - t0), error: String(e && e.message || e) });
   }
   scheduleRelayout(tab);
 }
@@ -757,6 +809,13 @@ function relayout() {
   W.pending_images();
   for (const u of outJSON()) loadImage(T, u, T.loadId);
   $('perf').textContent = `layout ${T.lastLayoutMs.toFixed(0)} ms`;
+  if (state.overlay) {
+    W.control_for_node(state.overlay.hit.control);
+    const c = outJSON();
+    if (c.x !== undefined) { Object.assign(state.overlay.hit, { x: c.x, y: c.y, w: c.w, h: c.h }); positionOverlay(); }
+  }
+  jsLayout(T);
+  if (T.devOpen) devDirty(T);
   draw();
 }
 
@@ -846,7 +905,9 @@ function paint() {
     }
   }
   while (clipDepth-- > 0) ctx.restore();
+  paintFind(sy, sy + h);
   paintSelection(sy, sy + h);
+  paintHighlight(ctx);
   animateIfNeeded(animVisible);
   if (state.overlay) positionOverlay();
 }
@@ -859,13 +920,13 @@ function shade(color, f) {
 }
 
 // Borders: each side is a trapezoid so corners mitre like CSS (CSS Backgrounds §4).
-function drawBorder(x, y, w, h, wd, cols, styles, radius) {
+function drawBorder(x, y, w, h, wd, cols, styles, radius, cx = ctx) {
   const [t, r, b, l] = wd;
-  if (radius > 0 && t === r && r === b && b === l && cols.every((c) => c === cols[0]) && styles.every((s) => s === styles[0]) && ctx.roundRect) {
-    ctx.strokeStyle = cols[0]; ctx.lineWidth = t;
-    ctx.setLineDash(styles[0] === 'dashed' ? [t * 3, t * 2] : styles[0] === 'dotted' ? [t, t] : []);
-    ctx.beginPath(); ctx.roundRect(x + t / 2, y + t / 2, w - t, h - t, Math.max(0, radius - t / 2)); ctx.stroke();
-    ctx.setLineDash([]);
+  if (radius > 0 && t === r && r === b && b === l && cols.every((c) => c === cols[0]) && styles.every((s) => s === styles[0]) && cx.roundRect) {
+    cx.strokeStyle = cols[0]; cx.lineWidth = t;
+    cx.setLineDash(styles[0] === 'dashed' ? [t * 3, t * 2] : styles[0] === 'dotted' ? [t, t] : []);
+    cx.beginPath(); cx.roundRect(x + t / 2, y + t / 2, w - t, h - t, Math.max(0, radius - t / 2)); cx.stroke();
+    cx.setLineDash([]);
     return;
   }
   const sides = [
@@ -883,27 +944,27 @@ function drawBorder(x, y, w, h, wd, cols, styles, radius) {
     if (st === 'inset' || st === 'groove') col = (i === 0 || i === 3) ? shade(col, 0.6) : shade(col, 1.25);
     if (st === 'outset' || st === 'ridge') col = (i === 0 || i === 3) ? shade(col, 1.25) : shade(col, 0.6);
     if (st === 'dashed' || st === 'dotted') {
-      ctx.strokeStyle = col; ctx.lineWidth = width;
-      ctx.setLineDash(st === 'dashed' ? [width * 3, width * 2] : [width, width]);
-      ctx.beginPath();
-      if (i === 0) { ctx.moveTo(x, y + t / 2); ctx.lineTo(x + w, y + t / 2); }
-      if (i === 1) { ctx.moveTo(x + w - r / 2, y); ctx.lineTo(x + w - r / 2, y + h); }
-      if (i === 2) { ctx.moveTo(x, y + h - b / 2); ctx.lineTo(x + w, y + h - b / 2); }
-      if (i === 3) { ctx.moveTo(x + l / 2, y); ctx.lineTo(x + l / 2, y + h); }
-      ctx.stroke(); ctx.setLineDash([]);
+      cx.strokeStyle = col; cx.lineWidth = width;
+      cx.setLineDash(st === 'dashed' ? [width * 3, width * 2] : [width, width]);
+      cx.beginPath();
+      if (i === 0) { cx.moveTo(x, y + t / 2); cx.lineTo(x + w, y + t / 2); }
+      if (i === 1) { cx.moveTo(x + w - r / 2, y); cx.lineTo(x + w - r / 2, y + h); }
+      if (i === 2) { cx.moveTo(x, y + h - b / 2); cx.lineTo(x + w, y + h - b / 2); }
+      if (i === 3) { cx.moveTo(x + l / 2, y); cx.lineTo(x + l / 2, y + h); }
+      cx.stroke(); cx.setLineDash([]);
       continue;
     }
-    ctx.fillStyle = col;
+    cx.fillStyle = col;
     const p = sides[i];
-    ctx.beginPath(); ctx.moveTo(...p[0]); ctx.lineTo(...p[1]); ctx.lineTo(...p[2]); ctx.lineTo(...p[3]); ctx.closePath(); ctx.fill();
+    cx.beginPath(); cx.moveTo(...p[0]); cx.lineTo(...p[1]); cx.lineTo(...p[2]); cx.lineTo(...p[3]); cx.closePath(); cx.fill();
     if (st === 'double' && width >= 3) {
       // carve out the middle third
-      ctx.fillStyle = T.bg;
+      cx.fillStyle = T.bg;
       const k = width / 3;
-      if (i === 0) ctx.fillRect(x + l / 3, y + k, w - (l + r) / 3, k);
-      if (i === 2) ctx.fillRect(x + l / 3, y + h - 2 * k, w - (l + r) / 3, k);
-      if (i === 1) ctx.fillRect(x + w - 2 * k, y + t / 3, k, h - (t + b) / 3);
-      if (i === 3) ctx.fillRect(x + k, y + t / 3, k, h - (t + b) / 3);
+      if (i === 0) cx.fillRect(x + l / 3, y + k, w - (l + r) / 3, k);
+      if (i === 2) cx.fillRect(x + l / 3, y + h - 2 * k, w - (l + r) / 3, k);
+      if (i === 1) cx.fillRect(x + w - 2 * k, y + t / 3, k, h - (t + b) / 3);
+      if (i === 3) cx.fillRect(x + k, y + t / 3, k, h - (t + b) / 3);
     }
   }
 }
@@ -1106,6 +1167,13 @@ window.addEventListener('mouseup', (ev) => {
   const moved = Math.hypot(ev.clientX - d.cx, ev.clientY - d.cy) > 4;
   if (moved || d.multi) return; // that was a selection gesture
   if (!ev.shiftKey && d.hit.control === undefined) clearSelection();
+  if (jsAlive(T)) {
+    // the page's scripts see the click; the runtime performs the default action
+    const [x, y] = docPoint(ev);
+    jsEvent(T, { kind: 'click', target: nodeAt(x, y), x, y, button: 0, ctrl: ev.ctrlKey, shift: ev.shiftKey, alt: ev.altKey, meta: ev.metaKey });
+    if (d.hit.control !== undefined && ['text', 'password', 'textarea', 'select'].includes(d.hit.kind)) openOverlay(d.hit);
+    return;
+  }
   if (d.hit.link) { openLink(d.hit.link, ev.ctrlKey || ev.metaKey); return; }
   if (d.hit.control !== undefined) handleControl(d.hit);
 });
@@ -1137,6 +1205,10 @@ view.addEventListener('mousemove', (ev) => {
   else if (overText(x, y)) cursor = 'text';
   view.style.cursor = cursor;
   status(hit.link || '');
+  if (jsAlive(T)) {
+    const n = nodeAt(x, y);
+    if (n !== T.hoverNode) { jsEvent(T, { kind: 'mouseover', target: n, from: T.hoverNode, x, y }); T.hoverNode = n; }
+  }
   // :hover — only restyle when some rule depends on it and layout is cheap.
   if (W.hover(x, y) && T.lastLayoutMs < 80) scheduleHoverRestyle();
 });
@@ -1148,7 +1220,7 @@ view.addEventListener('mouseleave', () => {
 });
 
 function openLink(url, newTab) {
-  if (/^javascript:/i.test(url)) { status('JavaScript is not supported'); return; }
+  if (/^javascript:/i.test(url)) { if (!jsAlive(T)) status(jsEnabled ? 'This page has no running scripts' : 'JavaScript is disabled'); return; }
   if (newTab) { openTab(url, { activate: false }); return; }
   navigate(url);
 }
@@ -1163,9 +1235,10 @@ function showMenu(items, cx, cy) {
   menu.innerHTML = '';
   for (const it of items) {
     if (it === '-') { const s = document.createElement('div'); s.className = 'sep'; menu.appendChild(s); continue; }
-    const [label, fn, disabled] = it;
+    const [label, fn, disabled, keys] = it;
     const b = document.createElement('button');
     b.textContent = label;
+    if (keys) { const k = document.createElement('span'); k.className = 'k'; k.textContent = keys; b.appendChild(k); }
     b.disabled = !!disabled;
     b.addEventListener('click', () => { hideMenu(); fn(); });
     menu.appendChild(b);
@@ -1202,6 +1275,11 @@ view.addEventListener('contextmenu', (ev) => {
     ['View page source', () => openTab('view-source:' + T.url)],
     ['History', () => openTab('about:history')],
     ['Save page as…', savePage],
+    '-',
+    ['Inspect element', () => inspectAt(x, y)],
+    ['JavaScript console' + (T.console.some((l) => l.startsWith('[error]')) ? ' (' + T.console.filter((l) => l.startsWith('[error]')).length + ' errors)' : ''), () => openDevtools('console')],
+    ...(jsStateOf(T) === 'running' ? [['Pause JavaScript (F8)', () => pauseJS(T)]] : jsStateOf(T) === 'paused' ? [['Resume JavaScript (F8)', () => resumeJS(T)]] : []),
+    [jsEnabled ? 'Disable JavaScript' : 'Enable JavaScript', () => setJsEnabled(!jsEnabled)],
   );
   showMenu(items, ev.clientX, ev.clientY);
 });
@@ -1266,14 +1344,25 @@ function openOverlay(hit) {
   view.appendChild(el);
   positionOverlay();
   el.focus();
-  const commit = () => { W && call('set_value', hit.control, el.value); };
-  el.addEventListener('input', commit);
-  el.addEventListener('change', () => { commit(); if (hit.kind === 'select') { closeOverlay(); relayout(); } });
+  const tab = T;
+  const commit = () => { W && withTab(tab, () => call('set_value', hit.control, el.value)); };
+  jsEvent(tab, { kind: 'focus', target: hit.control });
+  el.addEventListener('input', () => { commit(); jsEvent(tab, { kind: 'input', target: hit.control, value: el.value }); });
+  el.addEventListener('change', () => {
+    commit();
+    if (hit.kind === 'select') { jsEvent(tab, { kind: 'input', target: hit.control, value: el.value }); closeOverlay(); relayout(); }
+  });
   el.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && hit.kind !== 'textarea') { commit(); closeOverlay(); relayout(); doSubmit(hit.control); }
+    const sent = jsEvent(tab, { kind: 'key', key: e.key, code: e.code, target: hit.control, ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey, meta: e.metaKey });
+    // with scripts, the runtime performs implicit submission
+    if (e.key === 'Enter' && hit.kind !== 'textarea') { commit(); if (!sent) { closeOverlay(); relayout(); doSubmit(hit.control); } }
     if (e.key === 'Escape') { closeOverlay(); relayout(); }
   });
-  el.addEventListener('blur', () => setTimeout(() => { if (state.overlay && state.overlay.el === el) { commit(); closeOverlay(); relayout(); } }, 100));
+  el.addEventListener('blur', () => setTimeout(() => {
+    if (state.overlay && state.overlay.el === el) { commit(); closeOverlay(); relayout(); }
+    jsEvent(tab, { kind: 'change', target: hit.control });
+    jsEvent(tab, { kind: 'blur', target: hit.control });
+  }, 100));
 }
 
 function positionOverlay() {
@@ -1291,14 +1380,21 @@ window.addEventListener('resize', () => { scheduleRelayout(); });
 $('back').onclick = () => go(-1);
 $('fwd').onclick = () => go(1);
 $('reload').onclick = () => (T.loading ? stopLoading() : navigate(T.url, { push: false, scroll: view.scrollTop }));
-$('home').onclick = () => navigate('about:home');
+$('home').onclick = () => navigate(homeURL());
 $('nav').addEventListener('submit', (e) => { e.preventDefault(); navigate(addr.value); addr.blur(); });
 view.addEventListener('scroll', () => saveSession());
+let jsScrollQueued = false;
+view.addEventListener('scroll', () => {
+  if (!jsAlive(T) || jsScrollQueued) return;
+  jsScrollQueued = true;
+  requestAnimationFrame(() => { jsScrollQueued = false; jsSend(T, { type: 'scroll', y: view.scrollTop }); });
+});
 window.addEventListener('keydown', (e) => {
   const inField = e.target === addr || (state.overlay && e.target === state.overlay.el);
   if (e.key === 'Escape') { hideMenu(); if (T.loading && !inField) stopLoading(); }
   if (inField) return;
   const mod = e.ctrlKey || e.metaKey;
+  if (jsAlive(T) && e.target !== addr && !/^(Shift|Control|Alt|Meta)$/.test(e.key)) jsEvent(T, { kind: 'key', key: e.key, code: e.code, target: -1, ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey, meta: e.metaKey });
   if (e.altKey && /^[1-9]$/.test(e.key)) { e.preventDefault(); const t = e.key === '9' ? tabs[tabs.length - 1] : tabs[+e.key - 1]; if (t) switchTab(t); }
   if (e.altKey && e.key.toLowerCase() === 't') { e.preventDefault(); openTab('about:home'); addr.focus(); addr.select(); }
   if (e.altKey && e.key.toLowerCase() === 'w') { e.preventDefault(); closeTab(T); }
@@ -1322,12 +1418,11 @@ async function boot() {
   } else {
     bytes = new Uint8Array(await (await fetch('engine.wasm')).arrayBuffer());
   }
+  state.wasmBytes = bytes;
   const { instance } = await WebAssembly.instantiate(bytes, imports);
   W = instance.exports;
   // Follow the system light/dark preference (prefers-color-scheme), live.
-  const darkMQ = window.matchMedia('(prefers-color-scheme: dark)');
-  W.set_dark(darkMQ.matches ? 1 : 0);
-  darkMQ.addEventListener('change', () => { W.set_dark(darkMQ.matches ? 1 : 0); relayout(); });
+  W.set_dark(effectiveDark() ? 1 : 0); // theme setting or the system preference (settings.js)
   try {
     const r = await fetch('/__relay/info', { headers: { 'X-Relay': '1' } });
     const info = r.ok ? await r.json() : {};
@@ -1339,13 +1434,13 @@ async function boot() {
     ? 'Requests are serialised and parsed by the Rust engine (RFC 9112) with its own cookie jar (RFC 6265); the local relay only pipes bytes over TCP' + (state.relayTls ? ' or TLS.' : '.')
     : 'No relay detected. http(s) pages load through the host browser\'s fetch(), which only works for servers that send CORS headers. Run the relay to browse any http:// site.';
   // Restore the previous session's tabs (lazily: only the active one loads now).
-  const session = store.get('rwb.session', null);
+  const session = settings.startup === 'home' ? null : store.get('rwb.session', null);
   if (session && session.tabs && session.tabs.length) {
     for (const st of session.tabs) {
       const e = st.hist[st.idx] || st.hist[st.hist.length - 1];
       if (!e) continue;
       const tab = newTab(e.url);
-      tab.hist = { list: st.hist.map((h) => ({ url: h.url, title: h.title, scroll: h.scroll || 0 })), idx: Math.min(st.idx, st.hist.length - 1) };
+      tab.hist = { list: st.hist.map((h) => ({ url: h.url, title: h.title, scroll: h.scroll || 0, state: h.state || null, doc: 0 })), idx: Math.min(st.idx, st.hist.length - 1) };
       tab.title = st.title || e.title || e.url;
       tab.needsLoad = true;
       tab.scroll = e.scroll || 0;
@@ -1355,7 +1450,7 @@ async function boot() {
   // A #url on the page address opens that URL (without touching host history).
   const deep = location.hash.length > 1 ? decodeURIComponent(location.hash.slice(1)) : '';
   if (deep || !tabs.length) {
-    openTab(deep || 'about:home');
+    openTab(deep || homeURL());
   } else {
     renderTabs();
     switchTab(tabs[Math.max(0, Math.min(session.active, tabs.length - 1))]);

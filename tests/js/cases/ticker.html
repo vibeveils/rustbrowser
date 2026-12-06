@@ -1,0 +1,10 @@
+<!DOCTYPE html><title>Ticker</title>
+<style>#n{font:bold 40px sans-serif;color:#1d4ed8} .box{margin:16px;padding:12px 20px;border:3px solid #c2410c;background:#fff7ed}</style>
+<div class="box" id="box"><p>Ticks: <span id="n">0</span></p><p id="msg">running</p></div>
+<script>
+var n = 0;
+setInterval(function () { document.getElementById('n').textContent = ++n; }, 100);
+console.log('ticker started');
+console.warn('a warning for the console');
+fetch('dom.html').then(function (r) { console.log('fetched dom.html', r.status); });
+</script>

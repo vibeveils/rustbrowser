@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<!-- expect:
+before WRITTEN after
+custom:Hello, rwb
+input=typed
+-->
+<body><p>before <script>document.write('<b>WRITTEN</b>')</script> after</p>
+<my-greeting name="rwb"></my-greeting>
+<p id="i"></p>
+<input id="in" value="">
+<script>
+customElements.define('my-greeting', class extends HTMLElement {
+  connectedCallback() { this.textContent = 'custom:Hello, ' + this.getAttribute('name'); }
+});
+var inp = document.getElementById('in');
+inp.addEventListener('input', function(){ document.getElementById('i').textContent = 'input=' + inp.value; });
+</script>
+<!-- harness: { events: [{ kind: 'input', target: 'in', value: 'typed' }] } -->

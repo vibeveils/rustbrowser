@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<!-- expect:
+seq=micro,t0,t10,int1,int2,int3,raf
+loaded=yes dcl=yes
+mo=childList:1
+-->
+<body><p id="o"></p><p id="l"></p><p id="m"></p>
+<script>
+var seq = [], o = document.getElementById('o');
+setTimeout(function(){ seq.push('t10') }, 10);
+setTimeout(function(){ seq.push('t0') }, 0);
+Promise.resolve().then(function(){ seq.push('micro') });
+var k = 0, iv = setInterval(function(){ seq.push('int' + (++k)); if (k === 3) { clearInterval(iv); requestAnimationFrame(function(){ seq.push('raf'); o.textContent = 'seq=' + seq.join(','); }); } }, 15);
+var dcl = 'no';
+document.addEventListener('DOMContentLoaded', function(){ dcl = 'yes' });
+window.addEventListener('load', function(){ document.getElementById('l').textContent = 'loaded=yes dcl=' + dcl; });
+var mo = new MutationObserver(function(recs){ document.getElementById('m').textContent = 'mo=' + recs[0].type + ':' + recs.length; mo.disconnect(); });
+mo.observe(document.body, {childList: true});
+document.body.appendChild(document.createElement('span'));
+</script>

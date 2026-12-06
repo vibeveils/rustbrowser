@@ -57,6 +57,8 @@ pub struct BoxTree {
 pub struct FormState<'a> {
     pub values: &'a alloc::collections::BTreeMap<NodeId, String>,
     pub checked: &'a alloc::collections::BTreeMap<NodeId, bool>,
+    /// Scripting is enabled: <noscript> content is not rendered.
+    pub scripting: bool,
 }
 
 pub fn is_inline_level(b: &LBox) -> bool {
@@ -219,6 +221,9 @@ impl<'a> Builder<'a> {
                     return None;
                 }
                 let tag = e.name.as_str();
+                if tag == "noscript" && self.forms.scripting {
+                    return None;
+                }
                 // SVG/MathML internals are not rendered (only the outer box).
                 if self.dom.ancestor(n, "svg").is_some() {
                     return None;

@@ -1,0 +1,5 @@
+<!DOCTYPE html><title>Busy loop</title><h1>This page runs an infinite loop</h1><p id="p">before</p>
+<script>
+document.getElementById('p').textContent = 'loop starts in 100 ms';
+setTimeout(function () { while (true) {} }, 100);
+</script>

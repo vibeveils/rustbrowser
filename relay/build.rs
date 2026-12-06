@@ -2,7 +2,7 @@
 // relay binary so it runs stand-alone, e.g. when double-clicked on Windows.
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(embedded_wasm)");
-    for f in ["../web/index.html", "../web/browser.js", "../web/engine.wasm"] {
+    for f in ["../web/index.html", "../web/browser.js", "../web/scripting.js", "../web/devtools.js", "../web/menu.js", "../web/settings.js", "../web/runtime.js", "../web/engine.wasm"] {
         println!("cargo:rerun-if-changed={}", f);
     }
     if std::path::Path::new("../web/engine.wasm").exists() {
